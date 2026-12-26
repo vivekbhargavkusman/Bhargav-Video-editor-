@@ -7,8 +7,10 @@ import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'timeline.dart';
 
@@ -35,6 +37,10 @@ class _EditorState extends State<Editor> {
   late final video = VideoController(player);
   late final StreamSubscription<Duration> positions;
 
+  late final StreamSubscription<bool> completions;
+  Future<void> saving = Future.value();
+
+  bool playingAll = false;
   int selected = 0;
   double position = 0;
   bool busy = false;
@@ -49,19 +55,82 @@ class _EditorState extends State<Editor> {
     positions = player.stream.position.listen((p) {
       if (mounted) setState(() => position = p.inMilliseconds / 1000);
     });
+    completions = player.stream.completed.listen((done) {
+      if (done) next();
+    });
+    _run(restore);
   }
 
   @override
   void dispose() {
     positions.cancel();
+    completions.cancel();
     player.dispose();
     super.dispose();
   }
 
   Duration _time(double seconds) => Duration(milliseconds: (seconds * 1000).round());
 
+  Future<File> _projectFile() async =>
+      File('${(await getApplicationSupportDirectory()).path}/project.json');
+
+  /// Saves after every change. Writes are queued so they cannot overlap.
+  void save() {
+    final text = encodeProject(timeline.clips, vertical: vertical);
+    saving = saving
+        .then((_) async => (await _projectFile()).writeAsString(text, flush: true))
+        .then<void>((_) {})
+        .catchError((Object error) {
+      if (mounted) setState(() => status = 'Project save nahi hua: $error');
+    });
+  }
+
+  Future<void> restore() async {
+    final file = await _projectFile();
+    if (!await file.exists()) return;
+    final project = decodeProject(await file.readAsString());
+    final found = [
+      for (final c in project.clips)
+        if (await File(c.path).exists()) c,
+    ];
+    if (!mounted) return;
+    timeline.load(found);
+    final missing = project.clips.length - found.length;
+    setState(() {
+      vertical = project.vertical;
+      status = missing == 0 ? 'Pichhla project khul gaya' : '$missing clip ki file nahi mili';
+    });
+    await show(0);
+  }
+
+  Future<void> playAll() async {
+    if (timeline.clips.isEmpty) return;
+    await show(0);
+    playingAll = true;
+    await player.play();
+  }
+
+  /// Moves to the following clip while the whole timeline is playing.
+  Future<void> next() async {
+    if (!playingAll) return;
+    if (selected >= timeline.clips.length - 1) {
+      playingAll = false;
+      return;
+    }
+    await show(selected + 1);
+    playingAll = true;
+    await player.play();
+  }
+
+  Future<void> playPause() async {
+    final c = clip;
+    if (c != null && position >= c.end - 0.1) await show();
+    await player.playOrPause();
+  }
+
   /// Loads the selected clip into the preview.
   Future<void> show([int? index]) async {
+    playingAll = false;
     final count = timeline.clips.length;
     setState(() {
       selected = count == 0 ? 0 : (index ?? selected).clamp(0, count - 1);
@@ -78,13 +147,6 @@ class _EditorState extends State<Editor> {
     }
   }
 
-  Future<String> _readable(String path) async {
-    if (!Platform.isAndroid) return path;
-    final saf = await FFmpegKitConfig.getSafParameterForRead(path);
-    if (saf == null) throw StateError('Android file access nahi mil saka');
-    return saf;
-  }
-
   Future<void> _run(Future<void> Function() work) async {
     setState(() => busy = true);
     try {
@@ -99,8 +161,8 @@ class _EditorState extends State<Editor> {
   Future<void> import() => _run(() async {
         final List<String> paths;
         if (Platform.isAndroid) {
-          final path = await FFmpegKitConfig.selectDocumentForRead('video/*');
-          paths = path == null ? [] : [path];
+          final file = await ImagePicker().pickVideo(source: ImageSource.gallery);
+          paths = file == null ? [] : [file.path];
         } else {
           final files = await openFiles(acceptedTypeGroups: const [
             XTypeGroup(label: 'Video', extensions: ['mp4', 'mkv', 'mov']),
@@ -108,7 +170,7 @@ class _EditorState extends State<Editor> {
           paths = [for (final f in files) f.path];
         }
         for (final path in paths) {
-          final session = await FFprobeKit.getMediaInformation(await _readable(path));
+          final session = await FFprobeKit.getMediaInformation(path);
           final info = session.getMediaInformation();
           final length = double.tryParse(info?.getDuration() ?? '');
           if (info == null || length == null) {
@@ -125,12 +187,14 @@ class _EditorState extends State<Editor> {
         }
         if (!mounted || paths.isEmpty) return;
         status = 'Video jud gayi';
+        save();
         await show(timeline.clips.length - 1);
       });
 
   Future<void> export() => _run(() async {
         final clips = timeline.clips;
         if (clips.isEmpty) return;
+        playingAll = false;
         await player.pause();
         final String target;
         if (Platform.isAndroid) {
@@ -149,7 +213,7 @@ class _EditorState extends State<Editor> {
           target = location.path;
         }
         setState(() => status = 'Export ho raha hai...');
-        final sources = [for (final c in clips) await _readable(c.path)];
+        final sources = [for (final c in clips) c.path];
         final session = await FFmpegKit.executeWithArguments(
           exportArguments(clips, sources, target, vertical: vertical),
         );
@@ -164,6 +228,7 @@ class _EditorState extends State<Editor> {
   /// Runs a timeline edit, then refreshes the preview.
   void edit(bool Function() change, {int? select}) {
     if (change()) {
+      save();
       show(select);
     } else {
       setState(() => status = 'Slider ko clip ke beech mein laayein');
@@ -179,12 +244,19 @@ class _EditorState extends State<Editor> {
         title: const Text('Bhargav Video Editor'),
         actions: [
           IconButton(
+            tooltip: 'Naya project',
+            icon: const Icon(Icons.note_add_outlined),
+            // Undo brings the clips back.
+            onPressed: ready ? () => edit(timeline.clear) : null,
+          ),
+          IconButton(
             tooltip: 'Undo',
             icon: const Icon(Icons.undo),
             onPressed: busy || !timeline.canUndo
                 ? null
                 : () {
                     timeline.undo();
+                    save();
                     show();
                   },
           ),
@@ -195,6 +267,7 @@ class _EditorState extends State<Editor> {
                 ? null
                 : () {
                     timeline.redo();
+                    save();
                     show();
                   },
           ),
@@ -225,7 +298,8 @@ class _EditorState extends State<Editor> {
             alignment: WrapAlignment.center,
             children: [
               FilledButton(onPressed: busy ? null : import, child: const Text('Video jodein')),
-              OutlinedButton(onPressed: ready ? player.playOrPause : null, child: const Text('Play / Pause')),
+              OutlinedButton(onPressed: ready ? playPause : null, child: const Text('Play / Pause')),
+              OutlinedButton(onPressed: ready ? playAll : null, child: const Text('Poora play')),
               OutlinedButton(
                 onPressed: ready ? () => edit(() => timeline.split(selected, position)) : null,
                 child: const Text('Split'),
@@ -276,11 +350,22 @@ class _EditorState extends State<Editor> {
           SwitchListTile(
             title: const Text('9:16 (Shorts/Reels)'),
             value: vertical,
-            onChanged: busy ? null : (v) => setState(() => vertical = v),
+            onChanged: busy
+                ? null
+                : (v) {
+                    setState(() => vertical = v);
+                    save();
+                  },
           ),
           FilledButton(onPressed: ready ? export : null, child: const Text('720p export')),
           if (busy) const LinearProgressIndicator(),
           SelectableText(status),
+        ],
+      ),
+    );
+  }
+}
+eText(status),
         ],
       ),
     );
