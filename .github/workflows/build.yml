@@ -12,6 +12,7 @@ jobs:
           channel: stable
       - run: flutter create . --platforms=windows --project-name bhargav_video_editor
       - run: flutter pub get
+      - run: flutter test test/timeline_test.dart
       - run: flutter build windows --release
       - uses: actions/upload-artifact@v6
         with:
@@ -30,9 +31,13 @@ jobs:
         with:
           channel: stable
       - run: flutter create . --platforms=android --project-name bhargav_video_editor
+      # media_kit and ffmpeg_kit both ship libc++_shared.so
+      - run: |
+          printf '\nandroid {\n    packaging {\n        jniLibs {\n            pickFirsts += "**/libc++_shared.so"\n        }\n    }\n}\n' >> android/app/build.gradle.kts
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v6
         with:
           name: android-apk
           path: build/app/outputs/flutter-apk/app-release.apk
+          
