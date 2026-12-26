@@ -365,9 +365,3 @@ class _EditorState extends State<Editor> {
     );
   }
 }
-eText(status),
-        ],
-      ),
-    );
-  }
-}
