@@ -1,0 +1,15 @@
+name: bhargav_video_editor
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  ffmpeg_kit_flutter_new: ^4.6.7
+  file_selector: ^1.0.3
+
+flutter:
+  uses-material-design: true
