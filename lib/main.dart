@@ -27,44 +27,37 @@ class _EditorState extends State<Editor> {
   bool busy = false;
 
   Future<void> pick() async {
-    final path = Platform.isAndroid
-        ? await FFmpegKitConfig.selectDocumentForRead('video/*')
-        : (await openFile(acceptedTypeGroups: const [
-            XTypeGroup(label: 'Video', extensions: ['mp4', 'mkv', 'mov']),
-          ]))
-            ?.path;
-    if (path != null) {
+    try {
+      final path = Platform.isAndroid
+          ? await FFmpegKitConfig.selectDocumentForRead('video/*')
+          : (await openFile(acceptedTypeGroups: const [
+              XTypeGroup(label: 'Video', extensions: ['mp4', 'mkv', 'mov']),
+            ]))
+              ?.path;
+      if (!mounted || path == null) return;
       setState(() {
         input = path;
         status = 'Video chun li gayi';
       });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => status = 'Video import fail hua: $error');
     }
   }
 
   Future<void> export(bool hd) async {
     final s = double.tryParse(start.text);
     final e = double.tryParse(end.text);
-    if (input == null || s == null || e == null || s < 0 || e <= s) {
+    final selectedInput = input;
+    if (selectedInput == null ||
+        s == null ||
+        e == null ||
+        !s.isFinite ||
+        !e.isFinite ||
+        s < 0 ||
+        e <= s) {
       setState(() => status = 'Video chunein aur sahi start/end likhein');
       return;
-    }
-
-    final String source;
-    final String target;
-    if (Platform.isAndroid) {
-      final uri = await FFmpegKitConfig.selectDocumentForWrite('edited.mp4', 'video/mp4');
-      if (uri == null) return;
-      source = (await FFmpegKitConfig.getSafParameterForRead(input!))!;
-      target = (await FFmpegKitConfig.getSafParameterForWrite(uri))!;
-    } else {
-      final location = await getSaveLocation(suggestedName: 'edited.mp4');
-      if (location == null) return;
-      if (location.path == input) {
-        setState(() => status = 'Output ka naam alag rakhein');
-        return;
-      }
-      source = input!;
-      target = location.path;
     }
 
     setState(() {
@@ -72,31 +65,70 @@ class _EditorState extends State<Editor> {
       status = 'Export ho raha hai...';
     });
 
-    final session = await FFmpegKit.executeWithArguments([
-      '-y',
-      '-ss', '$s',
-      '-i', source,
-      '-t', '${e - s}',
-      if (hd) ...[
-        '-vf', "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)'",
-        '-c:v', 'libx264',
-        '-preset', 'veryfast',
-        '-crf', '23',
-        '-c:a', 'aac',
-      ] else ...[
-        '-c', 'copy',
-      ],
-      target,
-    ]);
+    try {
+      final String source;
+      final String target;
+      if (Platform.isAndroid) {
+        final uri =
+            await FFmpegKitConfig.selectDocumentForWrite('edited.mp4', 'video/mp4');
+        if (uri == null) return;
+        final safSource =
+            await FFmpegKitConfig.getSafParameterForRead(selectedInput);
+        final safTarget = await FFmpegKitConfig.getSafParameterForWrite(uri);
+        if (safSource == null || safTarget == null) {
+          throw StateError('Android file access nahi mil saka');
+        }
+        source = safSource;
+        target = safTarget;
+      } else {
+        final location = await getSaveLocation(suggestedName: 'edited.mp4');
+        if (location == null) return;
+        if (location.path == selectedInput) {
+          if (mounted) setState(() => status = 'Output ka naam alag rakhein');
+          return;
+        }
+        source = selectedInput;
+        target = location.path;
+      }
 
-    final ok = ReturnCode.isSuccess(await session.getReturnCode());
-    final log = ok ? '' : (await session.getOutput()) ?? '';
-    setState(() {
-      busy = false;
-      status = ok
-          ? 'Export ho gaya'
-          : 'Export fail hua:\n${log.substring(log.length > 600 ? log.length - 600 : 0)}';
-    });
+      final session = await FFmpegKit.executeWithArguments([
+        '-y',
+        '-ss', '$s',
+        '-i', source,
+        '-t', '${e - s}',
+        if (hd) ...[
+          '-vf', "scale='if(gt(iw,ih),-2,720)':'if(gt(iw,ih),720,-2)'",
+          '-c:v', 'libx264',
+          '-preset', 'veryfast',
+          '-crf', '23',
+          '-c:a', 'aac',
+        ] else ...[
+          '-c', 'copy',
+        ],
+        target,
+      ]);
+
+      final ok = ReturnCode.isSuccess(await session.getReturnCode());
+      final log = ok ? '' : (await session.getOutput()) ?? '';
+      if (!mounted) return;
+      setState(() {
+        status = ok
+            ? 'Export ho gaya'
+            : 'Export fail hua:\n${log.substring(log.length > 600 ? log.length - 600 : 0)}';
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => status = 'Export fail hua: $error');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    start.dispose();
+    end.dispose();
+    super.dispose();
   }
 
   @override
