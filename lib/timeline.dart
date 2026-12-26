@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 /// One piece of a source video. Times are in seconds.
 class Clip {
   const Clip({
@@ -13,6 +15,17 @@ class Clip {
   final bool hasAudio;
 
   double get length => end - start;
+
+  Map<String, dynamic> toJson() =>
+      {'path': path, 'name': name, 'start': start, 'end': end, 'hasAudio': hasAudio};
+
+  static Clip fromJson(Map<String, dynamic> j) => Clip(
+        path: j['path'] as String,
+        name: j['name'] as String,
+        start: (j['start'] as num).toDouble(),
+        end: (j['end'] as num).toDouble(),
+        hasAudio: j['hasAudio'] as bool,
+      );
 
   Clip copyWith({double? start, double? end}) => Clip(
         path: path,
@@ -49,6 +62,13 @@ class Timeline {
       at - _clips[i].start >= minLength &&
       _clips[i].end - at >= minLength;
 
+  /// Replaces everything, with no undo history. Used to open a saved project.
+  void load(List<Clip> clips) {
+    _undo.clear();
+    _redo.clear();
+    _clips = List.unmodifiable(clips);
+  }
+
   void add(Clip clip) => _commit([..._clips, clip]);
 
   bool split(int i, double at) {
@@ -76,6 +96,12 @@ class Timeline {
     return true;
   }
 
+  bool clear() {
+    if (_clips.isEmpty) return false;
+    _commit([]);
+    return true;
+  }
+
   bool move(int from, int to) {
     if (!_has(from) || !_has(to) || from == to) return false;
     final next = [..._clips];
@@ -95,6 +121,19 @@ class Timeline {
     _undo.add(_clips);
     _clips = _redo.removeLast();
   }
+}
+
+String encodeProject(List<Clip> clips, {required bool vertical}) => jsonEncode({
+      'vertical': vertical,
+      'clips': [for (final c in clips) c.toJson()],
+    });
+
+({List<Clip> clips, bool vertical}) decodeProject(String text) {
+  final data = jsonDecode(text) as Map<String, dynamic>;
+  return (
+    clips: [for (final c in data['clips'] as List) Clip.fromJson(c as Map<String, dynamic>)],
+    vertical: data['vertical'] as bool,
+  );
 }
 
 /// FFmpeg arguments that join [clips] into one video.
