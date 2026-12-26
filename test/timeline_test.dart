@@ -28,4 +28,18 @@ void main() {
     expect(filter, contains('anullsrc'));
     expect(filter, contains('concat=n=2'));
   });
+
+  test('project survives save and open', () {
+    final saved = decodeProject(encodeProject([clip], vertical: true));
+    expect(saved.vertical, isTrue);
+    expect(saved.clips.single.toJson(), clip.toJson());
+  });
+
+  test('new project can be undone', () {
+    final t = Timeline()..add(clip);
+    expect(t.clear(), isTrue);
+    expect(t.clips, isEmpty);
+    t.undo();
+    expect(t.clips.length, 1);
+  });
 }
