@@ -8,15 +8,12 @@ import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:media_kit/media_kit.dart';
-import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:video_player/video_player.dart';
 
 import 'timeline.dart';
 
 void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  MediaKit.ensureInitialized();
   runApp(MaterialApp(
     title: 'Bhargav Video Editor',
     theme: ThemeData(brightness: Brightness.dark, colorSchemeSeed: Colors.amber),
@@ -33,11 +30,11 @@ class Editor extends StatefulWidget {
 
 class _EditorState extends State<Editor> {
   final timeline = Timeline();
-  final player = Player();
-  late final video = VideoController(player);
-  late final StreamSubscription<Duration> positions;
+  VideoPlayerController? player;
+  String? loaded;
+  bool advancing = false;
+  int request = 0; // only the latest show() may set up the preview
 
-  late final StreamSubscription<bool> completions;
   Future<void> saving = Future.value();
 
   bool playingAll = false;
@@ -52,20 +49,12 @@ class _EditorState extends State<Editor> {
   @override
   void initState() {
     super.initState();
-    positions = player.stream.position.listen((p) {
-      if (mounted) setState(() => position = p.inMilliseconds / 1000);
-    });
-    completions = player.stream.completed.listen((done) {
-      if (done) next();
-    });
     _run(restore);
   }
 
   @override
   void dispose() {
-    positions.cancel();
-    completions.cancel();
-    player.dispose();
+    player?.dispose();
     super.dispose();
   }
 
@@ -103,33 +92,52 @@ class _EditorState extends State<Editor> {
     await show(0);
   }
 
+  /// Follows the preview and stops it at the end of the selected clip.
+  Future<void> tick() async {
+    final v = player?.value;
+    final c = clip;
+    if (!mounted || v == null || c == null || advancing) return;
+    final now = v.position.inMilliseconds / 1000;
+    setState(() => position = now);
+    final ended = (v.isPlaying && now >= c.end - 0.05) || (playingAll && v.isCompleted);
+    if (!ended) return;
+    advancing = true;
+    try {
+      await player?.pause();
+      if (playingAll && selected < timeline.clips.length - 1) {
+        await show(selected + 1);
+        playingAll = true;
+        await player?.play();
+      } else {
+        playingAll = false;
+      }
+    } finally {
+      advancing = false;
+    }
+  }
+
   Future<void> playAll() async {
     if (timeline.clips.isEmpty) return;
     await show(0);
     playingAll = true;
-    await player.play();
-  }
-
-  /// Moves to the following clip while the whole timeline is playing.
-  Future<void> next() async {
-    if (!playingAll) return;
-    if (selected >= timeline.clips.length - 1) {
-      playingAll = false;
-      return;
-    }
-    await show(selected + 1);
-    playingAll = true;
-    await player.play();
+    await player?.play();
   }
 
   Future<void> playPause() async {
+    final p = player;
     final c = clip;
-    if (c != null && position >= c.end - 0.1) await show();
-    await player.playOrPause();
+    if (p == null || c == null) return;
+    if (p.value.isPlaying) {
+      await p.pause();
+      return;
+    }
+    if (position >= c.end - 0.1) await p.seekTo(_time(c.start));
+    await p.play();
   }
 
   /// Loads the selected clip into the preview.
   Future<void> show([int? index]) async {
+    final mine = ++request;
     playingAll = false;
     final count = timeline.clips.length;
     setState(() {
@@ -137,14 +145,36 @@ class _EditorState extends State<Editor> {
       position = clip?.start ?? 0;
     });
     final c = clip;
-    if (c == null) {
-      await player.stop();
-    } else {
-      await player.open(
-        Media(c.path, start: _time(c.start), end: _time(c.end)),
-        play: false,
-      );
+    if (c?.path != loaded) {
+      final old = player;
+      old?.removeListener(tick);
+      setState(() {
+        player = null;
+        loaded = null;
+      });
+      await old?.dispose();
+      if (c == null || mine != request) return;
+      final next = VideoPlayerController.file(File(c.path));
+      try {
+        await next.initialize();
+      } catch (error) {
+        await next.dispose();
+        if (mounted) setState(() => status = 'Preview nahi chala: $error');
+        return;
+      }
+      if (!mounted || mine != request) {
+        await next.dispose();
+        return;
+      }
+      next.addListener(tick);
+      setState(() {
+        player = next;
+        loaded = c.path;
+      });
     }
+    if (c == null) return;
+    await player?.pause();
+    await player?.seekTo(_time(c.start));
   }
 
   Future<void> _run(Future<void> Function() work) async {
@@ -195,7 +225,7 @@ class _EditorState extends State<Editor> {
         final clips = timeline.clips;
         if (clips.isEmpty) return;
         playingAll = false;
-        await player.pause();
+        await player?.pause();
         final String target;
         if (Platform.isAndroid) {
           final uri = await FFmpegKitConfig.selectDocumentForWrite('edited.mp4', 'video/mp4');
@@ -276,7 +306,20 @@ class _EditorState extends State<Editor> {
       body: ListView(
         padding: const EdgeInsets.all(12),
         children: [
-          AspectRatio(aspectRatio: 16 / 9, child: Video(controller: video, controls: NoVideoControls)),
+          AspectRatio(
+            aspectRatio: 16 / 9,
+            child: ColoredBox(
+              color: Colors.black,
+              child: player == null
+                  ? null
+                  : Center(
+                      child: AspectRatio(
+                        aspectRatio: player!.value.aspectRatio,
+                        child: VideoPlayer(player!),
+                      ),
+                    ),
+            ),
+          ),
           if (c != null) ...[
             Slider(
               min: c.start,
@@ -286,7 +329,7 @@ class _EditorState extends State<Editor> {
                   ? null
                   : (v) {
                       setState(() => position = v);
-                      player.seek(_time(v));
+                      player?.seekTo(_time(v));
                     },
             ),
             Text('${position.toStringAsFixed(1)} s  |  Total ${timeline.length.toStringAsFixed(1)} s',
