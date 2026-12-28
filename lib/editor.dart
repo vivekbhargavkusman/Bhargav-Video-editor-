@@ -1,0 +1,894 @@
+// The editor screen: top bar, picture, playback row, timeline and tools.
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:video_player/video_player.dart';
+
+import 'media.dart';
+import 'preview.dart';
+import 'sheets.dart';
+import 'timeline.dart';
+import 'timeline_view.dart';
+
+class Editor extends StatefulWidget {
+  const Editor({super.key});
+
+  @override
+  State<Editor> createState() => _EditorState();
+}
+
+class _EditorState extends State<Editor> with WidgetsBindingObserver {
+  final _timeline = Timeline();
+  final _proxies = Proxies();
+  final _thumbnails = Thumbnails();
+  late final _preview = Preview(_timeline, _proxies);
+  Settings _settings = const Settings();
+  int? _selected;
+
+  // The long job in progress, shown on top of the editor.
+  String? _stage;
+  double? _progress;
+  bool _canStop = false;
+
+  Future<void> _saving = Future.value();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _run('Opening your project', _restore));
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _preview.pause();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _preview.dispose();
+    _thumbnails.dispose();
+    super.dispose();
+  }
+
+  // ---- Project ----
+
+  Future<File> _projectFile() async =>
+      File('${(await getApplicationSupportDirectory()).path}/project.json');
+
+  /// Saves after every change. Writes are queued so they cannot overlap.
+  void _save() {
+    final text = encodeProject(_timeline.clips, _settings);
+    _saving = _writeAfter(_saving, text);
+  }
+
+  Future<void> _writeAfter(Future<void> previous, String text) async {
+    await previous;
+    try {
+      final file = await _projectFile();
+      // Writing aside first means a crash cannot leave half a project file.
+      final partial = File('${file.path}.tmp');
+      await partial.writeAsString(text, flush: true);
+      await partial.rename(file.path);
+    } catch (error) {
+      _say('The project could not be saved: $error');
+    }
+  }
+
+  Future<void> _restore() async {
+    final file = await _projectFile();
+    if (!await file.exists()) return;
+    final project = decodeProject(await file.readAsString());
+    final found = [
+      for (final clip in project.clips)
+        if (await File(clip.path).exists()) clip,
+    ];
+    var settings = project.settings;
+    final music = settings.musicPath;
+    if (music != null && !await File(music).exists()) {
+      settings = settings.copyWith(removeMusic: true);
+    }
+    if (!mounted) return;
+    _timeline.load(found);
+    setState(() => _settings = settings);
+    final missing = project.clips.length - found.length;
+    if (missing > 0) _say('$missing clip files were not found');
+    _proxies.enabled = settings.proxy;
+    await _preview.seek(0);
+    if (settings.proxy) {
+      await _makeProxies();
+      await _preview.refresh();
+    }
+  }
+
+  void _setSettings(Settings settings) {
+    setState(() => _settings = settings);
+    _save();
+  }
+
+  Future<void> _rename() async {
+    var text = _settings.title;
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Project name'),
+        content: TextFormField(
+          initialValue: text,
+          autofocus: true,
+          onChanged: (value) => text = value,
+          onFieldSubmitted: (value) => Navigator.pop(context, value),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, text),
+              child: const Text('Save')),
+        ],
+      ),
+    );
+    final trimmed = name?.trim() ?? '';
+    if (trimmed.isNotEmpty && mounted) {
+      _setSettings(_settings.copyWith(title: trimmed));
+    }
+  }
+
+  Future<void> _newProject() async {
+    if (_timeline.clips.isNotEmpty &&
+        !await _confirm(
+          'Start a new project?',
+          'The timeline and the music are cleared. Undo brings the clips back.',
+          yes: 'New project',
+        )) {
+      return;
+    }
+    if (!mounted) return;
+    _preview.pause();
+    _timeline.clear();
+    _selected = null;
+    _setSettings(Settings(
+      vertical: _settings.vertical,
+      resolution: _settings.resolution,
+      proxy: _settings.proxy,
+    ));
+    await _preview.seek(0);
+  }
+
+  // ---- Messages and long jobs ----
+
+  void _say(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(message),
+        behavior: SnackBarBehavior.floating,
+      ));
+  }
+
+  Future<bool> _confirm(String title, String text,
+      {required String yes, String no = 'Cancel'}) async {
+    if (!mounted) return false;
+    final answer = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Text(text),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false), child: Text(no)),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true), child: Text(yes)),
+        ],
+      ),
+    );
+    return answer ?? false;
+  }
+
+  Future<void> _showError(MediaException error) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(error.message),
+        content: error.details.isEmpty
+            ? null
+            : SingleChildScrollView(
+                child: SelectableText(error.details,
+                    style: const TextStyle(fontSize: 11)),
+              ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context), child: const Text('OK')),
+        ],
+      ),
+    );
+  }
+
+  /// Runs a long job with a progress screen on top of the editor.
+  Future<void> _run(String title, Future<void> Function() work,
+      {bool canStop = false}) async {
+    if (_stage != null) return;
+    _preview.pause();
+    _thumbnails.pause(true);
+    allowWork();
+    setState(() {
+      _stage = title;
+      _progress = null;
+      _canStop = canStop;
+    });
+    MediaException? failure;
+    try {
+      await work();
+    } on Cancelled {
+      _say('Stopped');
+    } on MediaException catch (error) {
+      failure = error;
+    } catch (error) {
+      failure = MediaException('Something went wrong', '$error');
+    } finally {
+      allowWork(); // a stop must not affect later work
+      _thumbnails.pause(false);
+      if (mounted) {
+        setState(() => _stage = null);
+        // The job may have changed the timeline or stopped half way.
+        _preview.refresh();
+      }
+    }
+    if (failure != null) await _showError(failure);
+  }
+
+  void _report(double progress, String stage) {
+    if (!mounted || _stage == null) return;
+    setState(() {
+      _progress = progress;
+      _stage = stage;
+    });
+  }
+
+  /// Makes preview copies. Only call this inside [_run].
+  Future<void> _makeProxies() async {
+    if (!mounted) return;
+    setState(() => _canStop = true);
+    await _proxies.make(
+        [for (final clip in _timeline.clips) clip.path], _report);
+  }
+
+  // ---- Adding media ----
+
+  Future<void> _addVideo() => _run('Adding video', () async {
+        final List<({String path, String name})> picked;
+        if (Platform.isAndroid) {
+          final file =
+              await ImagePicker().pickVideo(source: ImageSource.gallery);
+          picked = file == null ? [] : [(path: file.path, name: '')];
+        } else {
+          final files = await openFiles(acceptedTypeGroups: const [
+            XTypeGroup(label: 'Video', extensions: ['mp4', 'mkv', 'mov']),
+          ]);
+          picked = [for (final f in files) (path: f.path, name: f.name)];
+        }
+        final first = _timeline.clips.length;
+        for (final video in picked) {
+          final info = await probe(video.path);
+          if (info == null || !info.hasVideo) {
+            throw const MediaException('This file could not be read as a video');
+          }
+          _timeline.add(Clip(
+            path: video.path,
+            name: video.name.isEmpty
+                ? 'Video ${_timeline.clips.length + 1}'
+                : video.name,
+            start: 0,
+            end: info.seconds,
+            hasAudio: info.hasAudio,
+          ));
+          _save();
+        }
+        if (!mounted || _timeline.clips.length == first) return;
+        setState(() => _selected = first);
+        await _preview.seek(_timeline.offsetOf(first));
+        if (_settings.proxy) {
+          await _makeProxies();
+          await _preview.refresh();
+        }
+      });
+
+  Future<void> _addMusic() => _run('Adding music', () async {
+        final file = await openFile(acceptedTypeGroups: const [
+          XTypeGroup(
+            label: 'Audio',
+            extensions: ['mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac'],
+            mimeTypes: ['audio/*'],
+          ),
+        ]);
+        if (file == null) return;
+        final info = await probe(file.path);
+        if (info == null || !info.hasAudio) {
+          throw const MediaException('No sound could be read from this file');
+        }
+        // Keep a copy, because the picked file may be a temporary one.
+        final support = await getApplicationSupportDirectory();
+        final folder = await Directory('${support.path}/music')
+            .create(recursive: true);
+        final dot = file.name.lastIndexOf('.');
+        final suffix = dot < 0 ? '' : file.name.substring(dot);
+        final copy = '${folder.path}/${await fileKey(file.path)}$suffix';
+        if (!await File(copy).exists()) await File(file.path).copy(copy);
+        if (!mounted) return;
+        _setSettings(
+            _settings.copyWith(musicPath: copy, musicName: file.name));
+      });
+
+  void _openMusic() {
+    if (_settings.musicPath == null) {
+      _addMusic();
+      return;
+    }
+    showMusicSheet(context, _settings,
+        onChange: _setSettings, onReplace: _addMusic);
+  }
+
+  // ---- Editing ----
+
+  /// Applies a timeline edit, then saves and updates the preview.
+  bool _edit(bool Function() change, [String? otherwise]) {
+    _preview.pause();
+    if (!change()) {
+      if (otherwise != null) _say(otherwise);
+      return false;
+    }
+    _changed();
+    return true;
+  }
+
+  void _changed() {
+    final count = _timeline.clips.length;
+    setState(() {
+      final selected = _selected;
+      if (selected != null && selected >= count) {
+        _selected = count == 0 ? null : count - 1;
+      }
+    });
+    _save();
+    _preview.seek(_preview.position);
+  }
+
+  /// An edit at the playhead, which must be on clip [i].
+  bool _atPlayhead(int i, bool Function(double time) change) {
+    if (_timeline.indexAt(_preview.position) != i) {
+      _say('Move the playhead over the selected clip');
+      return false;
+    }
+    return _edit(() => change(_preview.position),
+        'Move the playhead further inside the clip');
+  }
+
+  void _update(int i, Clip next) => _edit(() => _timeline.update(i, next));
+
+  void _startHere(int i) {
+    if (_atPlayhead(i, _timeline.trimStart)) {
+      _preview.seek(_timeline.offsetOf(i));
+    }
+  }
+
+  void _freeze(int i) {
+    if (!_atPlayhead(i, _timeline.freeze)) return;
+    // The held picture is either here or right after the first half.
+    final frozen = _timeline.clips[i].isStill ? i : i + 1;
+    setState(() => _selected = frozen);
+    _preview.seek(_timeline.offsetOf(frozen));
+  }
+
+  void _move(int i, int to) {
+    if (_edit(() => _timeline.move(i, to))) {
+      setState(() => _selected = to);
+      _preview.seek(_timeline.offsetOf(to));
+    }
+  }
+
+  void _delete(int i) {
+    if (_edit(() => _timeline.remove(i))) setState(() => _selected = null);
+  }
+
+  void _trimmed(int i, Clip next, bool fromStart) {
+    _edit(() => _timeline.update(i, next));
+    // Show the edge that was moved, also when nothing changed.
+    final start = _timeline.offsetOf(i);
+    final last = start + _timeline.clips[i].duration - 1 / 30;
+    _preview.seek(fromStart ? start : math.max(start, last));
+  }
+
+  void _openSpeed(int i) {
+    final clip = _timeline.clips[i];
+    showSpeedSheet(context, clip.speed,
+        (speed) => _update(i, clip.copyWith(speed: speed)));
+  }
+
+  void _openVolume(int i) {
+    final clip = _timeline.clips[i];
+    showSliderSheet(
+      context,
+      title: 'Clip volume',
+      value: clip.volume,
+      min: 0,
+      max: 2,
+      divisions: 40,
+      label: (v) => '${(v * 100).round()}%',
+      note: 'Above 100% is heard in the exported video only.',
+      onDone: (v) => _update(i, clip.copyWith(volume: v)),
+    );
+  }
+
+  void _openFade(int i) {
+    final clip = _timeline.clips[i];
+    showFadeSheet(
+      context,
+      fadeIn: clip.fadeIn,
+      fadeOut: clip.fadeOut,
+      onDone: (into, out) =>
+          _update(i, clip.copyWith(fadeIn: into, fadeOut: out)),
+    );
+  }
+
+  void _openDuration(int i) {
+    final clip = _timeline.clips[i];
+    const min = Timeline.minStill;
+    final max = math.max(10.0, clip.length);
+    showSliderSheet(
+      context,
+      title: 'Freeze frame length',
+      value: clip.length,
+      min: min,
+      max: max,
+      divisions: ((max - min) * 10).round(),
+      label: (v) => '${v.toStringAsFixed(1)} s',
+      onDone: (v) => _update(i, clip.copyWith(start: 0, end: v)),
+    );
+  }
+
+  void _openSilence(int i) => showSilenceSheet(
+      context, (noise, pause) => _cutSilences(i, noise, pause));
+
+  Future<void> _cutSilences(int i, double noiseDb, double minPause) =>
+      _run('Looking for silence', () async {
+        final clip = _timeline.clips[i];
+        final sound =
+            await findSound(clip, noiseDb: noiseDb, minPause: minPause);
+        if (!mounted) return;
+        if (sound.isEmpty) {
+          _say('All of it is below the silence level, so nothing was changed');
+          return;
+        }
+        final kept =
+            sound.fold(0.0, (sum, piece) => sum + piece.end - piece.start);
+        if (kept > clip.length - 0.05) {
+          _say('No pauses found');
+          return;
+        }
+        _timeline.replace(i, [
+          for (final (n, piece) in sound.indexed)
+            clip.copyWith(
+              start: piece.start,
+              end: piece.end,
+              fadeIn: n == 0 ? clip.fadeIn : 0,
+              fadeOut: n == sound.length - 1 ? clip.fadeOut : 0,
+            ),
+        ]);
+        _selected = null;
+        _changed();
+        await _preview.seek(_timeline.offsetOf(i));
+        final removed = (clip.length - kept) / clip.speed;
+        _say('Removed ${removed.toStringAsFixed(1)} s of silence');
+      }, canStop: true);
+
+  // ---- Export ----
+
+  Future<void> _export() async {
+    if (_timeline.clips.isEmpty) {
+      _say('Add a video first');
+      return;
+    }
+    await _run('Exporting', () async {
+      final clips = _timeline.clips;
+      final title =
+          _settings.title.replaceAll(RegExp(r'[\\/:*?"<>|]'), ' ').trim();
+      final name = '${title.isEmpty ? 'Video' : title}.mp4';
+      final result = await renderVideo(clips, _settings, _report);
+      try {
+        await _keep(result.video, result.seconds, name, clips);
+      } finally {
+        try {
+          await result.video.delete();
+        } on FileSystemException {
+          // It is in the cache and is removed by the next export.
+        }
+      }
+    }, canStop: true);
+  }
+
+  /// Saves the rendered video where the user wants it. The user can try again,
+  /// so that a long export is not lost by closing the dialog.
+  Future<void> _keep(
+      File video, double seconds, String name, List<Clip> clips) async {
+    while (mounted) {
+      setState(() {
+        _stage = 'Saving the video';
+        _progress = null;
+        _canStop = false;
+      });
+      var problem = 'The video is not saved yet';
+      try {
+        final message = await saveVideo(video, seconds, name, clips);
+        if (message != null) {
+          _say(message);
+          return;
+        }
+      } on MediaException catch (error) {
+        problem = error.message;
+      } on FileSystemException catch (error) {
+        problem = 'The video could not be saved there: ${error.message}';
+      }
+      final again = await _confirm(
+        problem,
+        'Choose a place to save the exported video, or discard it.',
+        yes: 'Save',
+        no: 'Discard',
+      );
+      if (!again) return;
+    }
+  }
+
+  // ---- Screen ----
+
+  @override
+  Widget build(BuildContext context) {
+    final index = _selected;
+    final clip = index != null && index < _timeline.clips.length
+        ? _timeline.clips[index]
+        : null;
+    final selected = clip == null ? null : index;
+    return PopScope(
+      canPop: selected == null && _stage == null,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && _stage == null) setState(() => _selected = null);
+      },
+      child: Scaffold(
+        backgroundColor: panel,
+        body: SafeArea(
+          child: Stack(children: [
+            LayoutBuilder(builder: (context, box) {
+              final screen = Column(children: [
+                _topBar(),
+                Expanded(child: _canvas(selected != null)),
+                _transport(),
+                TimelineView(
+                  timeline: _timeline,
+                  preview: _preview,
+                  thumbnails: _thumbnails,
+                  proxies: _proxies,
+                  musicName:
+                      _settings.musicPath == null ? null : _settings.musicName,
+                  selected: selected,
+                  onSelect: (i) => setState(() => _selected = i),
+                  onTrim: _trimmed,
+                  onAudio: _openMusic,
+                ),
+                _toolbar(selected),
+              ]);
+              // A very short window scrolls instead of overflowing.
+              if (box.maxHeight >= 480) return screen;
+              return SingleChildScrollView(
+                  child: SizedBox(height: 480, child: screen));
+            }),
+            if (_stage != null) _progressScreen(_stage!),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _topBar() => Padding(
+        padding: const EdgeInsets.fromLTRB(4, 4, 12, 4),
+        child: Row(children: [
+          IconButton(
+            tooltip: 'Close project',
+            icon: const Icon(Icons.close),
+            onPressed: _newProject,
+          ),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: PopupMenuButton<VoidCallback>(
+                tooltip: 'Project',
+                onSelected: (action) => action(),
+                itemBuilder: (context) => [
+                  PopupMenuItem(
+                      value: _rename, child: const Text('Rename project')),
+                  PopupMenuItem(
+                      value: _newProject, child: const Text('New project')),
+                ],
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Flexible(
+                      child: Text(_settings.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w600)),
+                    ),
+                    const Icon(Icons.keyboard_arrow_down, size: 20),
+                  ]),
+                ),
+              ),
+            ),
+          ),
+          PopupMenuButton<int>(
+            tooltip: 'Export quality',
+            initialValue: _settings.resolution,
+            onSelected: (value) =>
+                _setSettings(_settings.copyWith(resolution: value)),
+            itemBuilder: (context) => const [
+              PopupMenuItem(value: 720, child: Text('HD (720p)')),
+              PopupMenuItem(value: 1080, child: Text('FHD (1080p)')),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Text(_settings.resolution == 1080 ? 'FHD' : 'HD',
+                  style: const TextStyle(fontWeight: FontWeight.bold)),
+            ),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.white,
+              foregroundColor: Colors.black,
+              visualDensity: VisualDensity.compact,
+            ),
+            onPressed: _export,
+            child: const Row(mainAxisSize: MainAxisSize.min, children: [
+              Text('Export'),
+              Icon(Icons.chevron_right, size: 18),
+            ]),
+          ),
+        ]),
+      );
+
+  Widget _canvas(bool selected) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Center(
+          child: AspectRatio(
+            aspectRatio: _settings.vertical ? 9 / 16 : 16 / 9,
+            child: ColoredBox(
+              color: Colors.black,
+              child: ListenableBuilder(
+                listenable: _preview,
+                builder: (context, child) => _picture(selected),
+              ),
+            ),
+          ),
+        ),
+      );
+
+  Widget _picture(bool selected) {
+    if (_timeline.clips.isEmpty) {
+      return Center(
+        child: FilledButton.icon(
+          onPressed: _addVideo,
+          icon: const Icon(Icons.add),
+          label: const Text('Add video'),
+        ),
+      );
+    }
+    final problem = _preview.problem;
+    if (problem != null) {
+      return Center(child: Text(problem, textAlign: TextAlign.center));
+    }
+    final video = _preview.video;
+    if (video == null) return const Center(child: CircularProgressIndicator());
+    return Center(
+      child: AspectRatio(
+        aspectRatio: video.value.aspectRatio,
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            border: selected ? Border.all(color: accent, width: 2) : null,
+          ),
+          child: VideoPlayer(video),
+        ),
+      ),
+    );
+  }
+
+  Widget _transport() => SizedBox(
+        height: 48,
+        child: ListenableBuilder(
+          listenable: _preview,
+          builder: (context, child) => Stack(
+            alignment: Alignment.center,
+            children: [
+              Text(
+                '${formatTime(_preview.position)} / '
+                '${formatTime(_timeline.duration)}',
+                style: TextStyle(
+                    fontSize: 13,
+                    fontFeatures: [FontFeature.tabularFigures()]),
+              ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: IconButton(
+                  tooltip: _preview.playing ? 'Pause' : 'Play',
+                  iconSize: 30,
+                  icon: Icon(_preview.playing
+                      ? Icons.pause_rounded
+                      : Icons.play_arrow_rounded),
+                  onPressed: _timeline.clips.isEmpty
+                      ? null
+                      : () => _preview.playing
+                          ? _preview.pause()
+                          : _preview.play(),
+                ),
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  IconButton(
+                    tooltip: 'Undo',
+                    icon: const Icon(Icons.undo),
+                    onPressed: _timeline.canUndo
+                        ? () => _edit(_timeline.undo)
+                        : null,
+                  ),
+                  IconButton(
+                    tooltip: 'Redo',
+                    icon: const Icon(Icons.redo),
+                    onPressed: _timeline.canRedo
+                        ? () => _edit(_timeline.redo)
+                        : null,
+                  ),
+                ]),
+              ),
+            ],
+          ),
+        ),
+      );
+
+  /// Tools for the selected clip, or for the whole project.
+  Widget _toolbar(int? i) {
+    final List<Widget> tools;
+    if (i == null) {
+      tools = [
+        _Tool(Icons.add_box_outlined, 'Add video', _addVideo),
+        _Tool(Icons.music_note_outlined, 'Audio', _openMusic),
+        _Tool(
+            Icons.aspect_ratio,
+            'Canvas',
+            () => showCanvasSheet(
+                context,
+                _settings.vertical,
+                (vertical) =>
+                    _setSettings(_settings.copyWith(vertical: vertical)))),
+        _Tool(Icons.auto_fix_high, 'Cleanup',
+            () => showCleanupSheet(context, _settings, _setSettings)),
+        _Tool(Icons.hd_outlined, 'Preview',
+            () => showPreviewSheet(context, _settings.proxy, _setProxy)),
+      ];
+    } else {
+      final clip = _timeline.clips[i];
+      final sound = clip.hasAudio && !clip.isStill;
+      tools = [
+        _Tool(Icons.content_cut, 'Split',
+            () => _atPlayhead(i, _timeline.split)),
+        if (!clip.isStill) _Tool(Icons.speed, 'Speed', () => _openSpeed(i)),
+        if (sound)
+          _Tool(Icons.volume_up_outlined, 'Volume', () => _openVolume(i)),
+        if (sound) _Tool(Icons.gradient, 'Fade', () => _openFade(i)),
+        if (!clip.isStill) _Tool(Icons.ac_unit, 'Freeze', () => _freeze(i)),
+        if (clip.isStill)
+          _Tool(Icons.timer_outlined, 'Duration', () => _openDuration(i)),
+        if (sound)
+          _Tool(Icons.graphic_eq, 'Cut silences', () => _openSilence(i)),
+        _Tool(Icons.first_page, 'Start here', () => _startHere(i)),
+        _Tool(Icons.last_page, 'End here',
+            () => _atPlayhead(i, _timeline.trimEnd)),
+        if (i > 0)
+          _Tool(Icons.arrow_back, 'Move left', () => _move(i, i - 1)),
+        if (i < _timeline.clips.length - 1)
+          _Tool(Icons.arrow_forward, 'Move right', () => _move(i, i + 1)),
+        _Tool(Icons.delete_outline, 'Delete', () => _delete(i)),
+      ];
+    }
+    return Material(
+      color: const Color(0xFF15161B),
+      child: SizedBox(
+        height: 68,
+        child: Row(children: [
+          if (i != null)
+            IconButton(
+              tooltip: 'Back',
+              icon: const Icon(Icons.chevron_left),
+              onPressed: () => setState(() => _selected = null),
+            ),
+          Expanded(
+            child: ScrollConfiguration(
+              behavior: const MouseDragScroll(),
+              child: ListView(
+                // A new list per mode, so each starts at its first tool.
+                key: ValueKey(i == null),
+                scrollDirection: Axis.horizontal,
+                children: tools,
+              ),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Future<void> _setProxy(bool on) async {
+    _proxies.enabled = on;
+    _setSettings(_settings.copyWith(proxy: on));
+    if (on) await _run('Making preview copies', _makeProxies, canStop: true);
+    await _preview.refresh();
+  }
+
+  Widget _progressScreen(String stage) => Positioned.fill(
+        child: ColoredBox(
+          color: Colors.black87,
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(32),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(stage,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 16)),
+                  const SizedBox(height: 16),
+                  LinearProgressIndicator(value: _progress),
+                  const SizedBox(height: 16),
+                  if (_canStop)
+                    const TextButton(onPressed: stopWork, child: Text('Stop')),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+}
+
+class _Tool extends StatelessWidget {
+  const _Tool(this.icon, this.label, this.onTap);
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+        onTap: onTap,
+        child: SizedBox(
+          width: 78,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon),
+              const SizedBox(height: 4),
+              Text(label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11)),
+            ],
+          ),
+        ),
+      );
+}
