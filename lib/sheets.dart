@@ -1,0 +1,304 @@
+// The panels that slide up from the bottom of the editor.
+import 'package:flutter/material.dart';
+
+import 'timeline.dart';
+import 'timeline_view.dart';
+
+/// Shows a panel with a title. The future ends when the panel closes.
+Future<void> _sheet(BuildContext context, String title,
+        Widget Function(BuildContext context, StateSetter setSheet) content) =>
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheet) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(title, style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 12),
+                content(context, setSheet),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+Widget _done(BuildContext context) => Align(
+      alignment: Alignment.centerRight,
+      child: FilledButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Done'),
+      ),
+    );
+
+Widget _note(String text) => Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Text(text,
+          style: const TextStyle(fontSize: 12, color: Colors.white60)),
+    );
+
+void showSpeedSheet(
+    BuildContext context, double speed, ValueChanged<double> onPick) {
+  _sheet(
+    context,
+    'Speed',
+    (context, setSheet) => Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        for (final value in const [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0])
+          ChoiceChip(
+            label: Text(speedLabel(value)),
+            selected: value == speed,
+            onSelected: (_) {
+              Navigator.pop(context);
+              onPick(value);
+            },
+          ),
+      ],
+    ),
+  );
+}
+
+/// One slider. [onDone] is called once, when the panel closes.
+Future<void> showSliderSheet(
+  BuildContext context, {
+  required String title,
+  required double value,
+  required double min,
+  required double max,
+  required int divisions,
+  required String Function(double value) label,
+  required ValueChanged<double> onDone,
+  String? note,
+}) async {
+  final start = value.clamp(min, max);
+  var current = start;
+  await _sheet(
+    context,
+    title,
+    (context, setSheet) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(label(current), textAlign: TextAlign.center),
+        Slider(
+          value: current,
+          min: min,
+          max: max,
+          divisions: divisions,
+          onChanged: (v) => setSheet(() => current = v),
+        ),
+        if (note != null) _note(note),
+        _done(context),
+      ],
+    ),
+  );
+  if (current != start) onDone(current);
+}
+
+Future<void> showFadeSheet(
+  BuildContext context, {
+  required double fadeIn,
+  required double fadeOut,
+  required void Function(double fadeIn, double fadeOut) onDone,
+}) async {
+  var into = fadeIn.clamp(0.0, 3.0);
+  var out = fadeOut.clamp(0.0, 3.0);
+  final before = (into, out);
+  await _sheet(context, 'Sound fade', (context, setSheet) {
+    Widget slider(String name, double value, ValueChanged<double> onChanged) =>
+        Row(children: [
+          SizedBox(width: 72, child: Text(name)),
+          Expanded(
+            child: Slider(
+              value: value,
+              max: 3,
+              divisions: 30,
+              onChanged: onChanged,
+            ),
+          ),
+          SizedBox(width: 44, child: Text('${value.toStringAsFixed(1)} s')),
+        ]);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        slider('Fade in', into, (v) => setSheet(() => into = v)),
+        slider('Fade out', out, (v) => setSheet(() => out = v)),
+        _done(context),
+      ],
+    );
+  });
+  if ((into, out) != before) onDone(into, out);
+}
+
+void showSilenceSheet(
+    BuildContext context, void Function(double noiseDb, double minPause) onRun) {
+  var noise = -35.0;
+  var pause = 0.6;
+  _sheet(
+    context,
+    'Cut silences',
+    (context, setSheet) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _note('Removes the quiet pauses from the selected clip. '
+            'Undo brings them back.'),
+        Text('Silence is anything below ${noise.round()} dB'),
+        Slider(
+          value: noise,
+          min: -50,
+          max: -20,
+          divisions: 30,
+          onChanged: (v) => setSheet(() => noise = v),
+        ),
+        Text('Shortest pause to cut: ${pause.toStringAsFixed(1)} s'),
+        Slider(
+          value: pause,
+          min: 0.3,
+          max: 2,
+          divisions: 17,
+          onChanged: (v) => setSheet(() => pause = v),
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: FilledButton.icon(
+            onPressed: () {
+              Navigator.pop(context);
+              onRun(noise, pause);
+            },
+            icon: const Icon(Icons.content_cut),
+            label: const Text('Cut silences'),
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+void showCanvasSheet(
+    BuildContext context, bool vertical, ValueChanged<bool> onPick) {
+  _sheet(context, 'Canvas', (context, setSheet) {
+    Widget choice(bool value, IconData icon, String name) => ListTile(
+          leading: Icon(icon),
+          title: Text(name),
+          trailing: value == vertical ? const Icon(Icons.check) : null,
+          onTap: () {
+            Navigator.pop(context);
+            onPick(value);
+          },
+        );
+    return Column(children: [
+      choice(false, Icons.crop_landscape, '16:9 landscape (YouTube)'),
+      choice(true, Icons.crop_portrait, '9:16 portrait (Shorts and Reels)'),
+    ]);
+  });
+}
+
+void showCleanupSheet(BuildContext context, Settings settings,
+    ValueChanged<Settings> onChange) {
+  var current = settings;
+  _sheet(context, 'Sound cleanup', (context, setSheet) {
+    void change(Settings next) {
+      setSheet(() => current = next);
+      onChange(next);
+    }
+
+    return Column(children: [
+      _note('Applied when the video is exported.'),
+      SwitchListTile(
+        title: const Text('Reduce noise'),
+        subtitle: const Text('Lowers hiss and hum in the clips'),
+        value: current.denoise,
+        onChanged: (v) => change(current.copyWith(denoise: v)),
+      ),
+      SwitchListTile(
+        title: const Text('Normalize volume'),
+        subtitle: const Text('Brings speech to a standard loudness'),
+        value: current.normalize,
+        onChanged: (v) => change(current.copyWith(normalize: v)),
+      ),
+    ]);
+  });
+}
+
+void showPreviewSheet(
+    BuildContext context, bool proxy, ValueChanged<bool> onChange) {
+  _sheet(
+    context,
+    'Preview',
+    (context, setSheet) => SwitchListTile(
+      title: const Text('Smooth preview (proxy)'),
+      subtitle: const Text('Plays small copies of your videos, for phones and '
+          'PCs with about 4 GB RAM. Export still uses the originals.'),
+      value: proxy,
+      onChanged: (v) {
+        Navigator.pop(context);
+        onChange(v);
+      },
+    ),
+  );
+}
+
+void showMusicSheet(
+  BuildContext context,
+  Settings settings, {
+  required ValueChanged<Settings> onChange,
+  required VoidCallback onReplace,
+}) {
+  var current = settings;
+  _sheet(context, 'Music', (context, setSheet) {
+    void change(Settings next) {
+      setSheet(() => current = next);
+      onChange(next);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(current.musicName, maxLines: 1, overflow: TextOverflow.ellipsis),
+        const SizedBox(height: 8),
+        Text('Music volume ${(current.musicVolume * 100).round()}%'),
+        Slider(
+          value: current.musicVolume.clamp(0.0, 1.0),
+          divisions: 20,
+          onChanged: (v) =>
+              setSheet(() => current = current.copyWith(musicVolume: v)),
+          onChangeEnd: (v) => change(current.copyWith(musicVolume: v)),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Lower music under speech'),
+          value: current.duck,
+          onChanged: (v) => change(current.copyWith(duck: v)),
+        ),
+        _note('The music is heard in the exported video, not in the preview.'),
+        Row(children: [
+          TextButton.icon(
+            onPressed: () {
+              Navigator.pop(context);
+              onReplace();
+            },
+            icon: const Icon(Icons.swap_horiz),
+            label: const Text('Replace'),
+          ),
+          TextButton.icon(
+            onPressed: () {
+              Navigator.pop(context);
+              onChange(current.copyWith(removeMusic: true));
+            },
+            icon: const Icon(Icons.delete_outline),
+            label: const Text('Remove'),
+          ),
+          const Spacer(),
+          _done(context),
+        ]),
+      ],
+    );
+  });
+}
