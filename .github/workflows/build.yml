@@ -3,6 +3,17 @@ name: build
 on: [push, workflow_dispatch]
 
 jobs:
+  # The C++23 engine on its own: unit tests, then its commands through FFmpeg.
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: g++ -std=c++23 -O2 -Wall -Wextra -Isrc tests/core_test.cpp src/bve_core.cpp -o core_test
+      - run: ./core_test
+      - run: g++ -std=c++23 -O2 -shared -fPIC -Isrc src/bve_core.cpp -o libbve.so
+      - run: python3 tests/ffmpeg_check.py ./libbve.so
+
   windows:
     runs-on: windows-latest
     steps:
@@ -12,7 +23,7 @@ jobs:
           channel: stable
       - run: flutter create . --platforms=windows --project-name bhargav_video_editor
       - run: flutter pub get
-      - run: flutter test test/timeline_test.dart
+      - run: flutter test test/timeline_test.dart test/engine_test.dart
       - run: flutter build windows --release
       - uses: actions/upload-artifact@v6
         with:
@@ -40,4 +51,5 @@ jobs:
         with:
           name: android-apk
           path: build/app/outputs/flutter-apk/*-release.apk
+
           
