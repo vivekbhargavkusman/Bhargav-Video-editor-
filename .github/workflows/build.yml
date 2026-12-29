@@ -45,11 +45,61 @@ jobs:
       # more than one plugin may ship libc++_shared.so
       - run: |
           printf '\nandroid {\n    packaging {\n        jniLibs {\n            pickFirsts += "**/libc++_shared.so"\n        }\n    }\n}\n' >> android/app/build.gradle.kts
+      # The same key on every build lets a new APK install over the old one.
+      # The key is kept only in the repository secrets: see docs/SIGNING.md.
+      - name: Add release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::warning::Signing secrets are not set. This APK uses a temporary debug key and will not install over an older one."
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode --ignore-garbage > android/app/release.keystore
+          # Stops here with a clear message if the password or the key is wrong.
+          keytool -list -keystore android/app/release.keystore -storepass:env KEYSTORE_PASSWORD -alias bve
+          cat >> android/app/build.gradle.kts <<'EOF'
+
+          android {
+              signingConfigs {
+                  create("release") {
+                      storeFile = file("release.keystore")
+                      storePassword = System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias = "bve"
+                      keyPassword = System.getenv("KEYSTORE_PASSWORD")
+                  }
+              }
+              buildTypes {
+                  getByName("release") {
+                      signingConfig = signingConfigs.getByName("release")
+                  }
+              }
+          }
+          EOF
       - run: flutter pub get
-      - run: flutter build apk --release --split-per-abi
+      # The build number goes up with every run, so Android sees each APK as newer.
+      - run: flutter build apk --release --split-per-abi --build-number=${{ github.run_number }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      # Fails the build if the APK did not get the release key.
+      - name: Check APK signature
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          signer=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          apk_sha=$("$signer" verify --print-certs build/app/outputs/flutter-apk/app-arm64-v8a-release.apk | grep -m1 'SHA-256 digest' | awk '{print $NF}')
+          echo "APK certificate SHA-256: $apk_sha"
+          [ -n "$apk_sha" ] || { echo "::error::Could not read the APK signature."; exit 1; }
+          [ -f android/app/release.keystore ] || exit 0
+          key_sha=$(keytool -list -v -keystore android/app/release.keystore -storepass:env KEYSTORE_PASSWORD -alias bve | grep -m1 'SHA256:' | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
+          if [ "$apk_sha" != "$key_sha" ]; then
+            echo "::error::The APK is not signed with the release key."
+            exit 1
+          fi
+          echo "Signed with the release key."
       - uses: actions/upload-artifact@v6
         with:
           name: android-apk
           path: build/app/outputs/flutter-apk/*-release.apk
-
           
