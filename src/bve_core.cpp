@@ -39,6 +39,10 @@ constexpr std::string_view kDenoise =
     "apad=pad_len=1200,highpass=f=80,afftdn=nr=12:nf=-30,"
     "atrim=start_sample=1200,asetpts=PTS-STARTPTS,";
 
+// Turns faint background sound down between words. agate adds no delay.
+constexpr std::string_view kGate =
+    "agate=threshold=0.015:ratio=4:attack=5:release=200,";
+
 constexpr std::string_view kLoudness =
     "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000";
 
@@ -115,6 +119,7 @@ std::string audio_graph(const BveClip& c, const BveRender& r, int64_t count) {
   std::string graph = std::format(
       "[0:a:0]atrim=start=0,aresample=48000:async=1:first_pts=0,{},", kStereo);
   if (r.denoise) graph += kDenoise;
+  if (r.gate) graph += kGate;
   graph += tempo_filters(c.speed);
   graph += std::format("volume={:.3f},apad,atrim=end_sample={}", c.volume,
                        samples);

@@ -29,7 +29,7 @@ struct BveRender {
   int32_t width;
   int32_t height;
   int32_t denoise;
-  int32_t reserved;
+  int32_t gate;  // silence faint sound between words
 };
 
 // What happens to the joined video.
