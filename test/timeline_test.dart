@@ -160,6 +160,37 @@ void main() {
         throwsFormatException);
   });
 
+  test('a photo is a still clip and stays one after save and open', () {
+    const photo = Media(path: 'p.png', name: 'p', kind: ClipKind.picture);
+    final t = Timeline()..add(photo.toClip());
+    expect(t.clips.single.isStill, isTrue);
+    expect(t.duration, 3);
+    final saved =
+        decodeProject(encodeProject(t.clips, const Settings(), [photo]));
+    expect(saved.clips.single.isPicture, isTrue);
+    expect(saved.media.single.path, 'p.png');
+  });
+
+  test('sound can be split but has no picture to freeze', () {
+    const song = Media(
+        path: 's.mp3',
+        name: 's',
+        kind: ClipKind.sound,
+        seconds: 10,
+        hasAudio: true);
+    final t = Timeline()..add(song.toClip());
+    expect(t.freeze(4), isFalse);
+    expect(t.split(4), isTrue);
+    expect(t.clips.map((c) => c.isSound), [true, true]);
+  });
+
+  test('an older project gets its media bin from the clips', () {
+    final saved = decodeProject('{"clips": [{"path": "a.mp4", "name": "a", '
+        '"start": 2, "end": 6, "hasAudio": true}]}');
+    expect(saved.media.single.path, 'a.mp4');
+    expect(saved.media.single.seconds, 6);
+  });
+
   test('time is shown as minutes, seconds and tenths', () {
     expect(formatTime(0), '00:00.0');
     expect(formatTime(65.25), '01:05.2');
