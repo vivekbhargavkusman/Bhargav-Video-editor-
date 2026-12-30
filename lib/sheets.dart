@@ -1,6 +1,9 @@
 // The panels that slide up from the bottom of the editor.
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
+import 'media.dart';
 import 'timeline.dart';
 import 'timeline_view.dart';
 
@@ -307,4 +310,67 @@ void showMusicSheet(
       ],
     );
   });
+}
+
+/// The files of the project with their details. Tap one to add it again.
+void showMediaSheet(BuildContext context, List<Media> media,
+    Thumbnails thumbnails, void Function(Media) onAdd) {
+  _sheet(context, 'Media', (context, setSheet) {
+    if (media.isEmpty) return const Text('Add a video, photo or audio first.');
+    return ListenableBuilder(
+      listenable: thumbnails,
+      builder: (context, child) => Column(children: [
+        for (final item in media)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: SizedBox(
+                width: 56, height: 40, child: _mediaPicture(item, thumbnails)),
+            title: Text(item.name,
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(_mediaDetails(item)),
+            trailing: const Icon(Icons.add),
+            onTap: () {
+              Navigator.pop(context);
+              onAdd(item);
+            },
+          ),
+      ]),
+    );
+  });
+}
+
+Widget _mediaPicture(Media item, Thumbnails thumbnails) {
+  final file = switch (item.kind) {
+    ClipKind.picture => item.path,
+    ClipKind.video when File(item.path).existsSync() =>
+      thumbnails.picture(item.path, item.seconds, 0),
+    _ => null,
+  };
+  if (file == null) {
+    return Icon(item.kind == ClipKind.sound
+        ? Icons.music_note
+        : Icons.movie_outlined);
+  }
+  return Image.file(File(file),
+      fit: BoxFit.cover,
+      cacheHeight: 96,
+      errorBuilder: (context, error, stack) =>
+          const Icon(Icons.broken_image_outlined));
+}
+
+/// For example "Video · 01:23.4 · 1920×1080 · 12.3 MB".
+String _mediaDetails(Media item) {
+  final file = File(item.path);
+  return [
+    switch (item.kind) {
+      ClipKind.video => 'Video',
+      ClipKind.picture => 'Photo',
+      ClipKind.sound => 'Audio',
+    },
+    if (item.seconds > 0) formatTime(item.seconds),
+    if (item.width > 0) '${item.width}×${item.height}',
+    file.existsSync()
+        ? '${(file.lengthSync() / (1024 * 1024)).toStringAsFixed(1)} MB'
+        : 'missing',
+  ].join(' · ');
 }

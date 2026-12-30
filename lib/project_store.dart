@@ -4,7 +4,7 @@ import 'dart:io';
 
 import 'timeline.dart';
 
-typedef Project = ({List<Clip> clips, Settings settings});
+typedef Project = ({List<Clip> clips, Settings settings, List<Media> media});
 
 class ProjectStore {
   ProjectStore(this.folder, {this.snapshots = 3});

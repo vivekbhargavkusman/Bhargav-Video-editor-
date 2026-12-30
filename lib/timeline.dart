@@ -12,7 +12,10 @@ const projectVersion = 2;
 int toTicks(double seconds) => (seconds * ticksPerSecond).round();
 double toSeconds(int ticks) => ticks / ticksPerSecond;
 
-/// One piece of a source video on the timeline. Times are stored in ticks and
+/// What a clip shows and plays. A picture is a still clip of an image file.
+enum ClipKind { video, picture, sound }
+
+/// One piece of a source file on the timeline. Times are stored in ticks and
 /// read as seconds.
 class Clip {
   // `+ 0.5) ~/ 1` rounds like toTicks and keeps the constructor const.
@@ -28,6 +31,7 @@ class Clip {
     double fadeIn = 0,
     double fadeOut = 0,
     double? still,
+    this.kind = ClipKind.video,
   })  : startTicks = (start * ticksPerSecond + 0.5) ~/ 1,
         endTicks = (end * ticksPerSecond + 0.5) ~/ 1,
         sourceTicks = ((sourceLength ?? end) * ticksPerSecond + 0.5) ~/ 1,
@@ -37,6 +41,10 @@ class Clip {
             still == null ? null : (still * ticksPerSecond + 0.5) ~/ 1;
 
   final String path, name;
+  final ClipKind kind;
+
+  bool get isPicture => kind == ClipKind.picture;
+  bool get isSound => kind == ClipKind.sound;
 
   /// Part of the source that is used. A freeze frame runs from 0 to the time
   /// it is held.
@@ -93,6 +101,7 @@ class Clip {
         fadeIn: fadeIn ?? this.fadeIn,
         fadeOut: fadeOut ?? this.fadeOut,
         still: still,
+        kind: kind,
       );
 
   /// This clip with one edge dragged by [delta] timeline seconds.
@@ -124,6 +133,7 @@ class Clip {
         'volume': volume,
         'fadeInTicks': fadeInTicks,
         'fadeOutTicks': fadeOutTicks,
+        if (kind != ClipKind.video) 'kind': kind.name,
         if (stillTicks != null) 'stillTicks': stillTicks,
       };
 
@@ -151,8 +161,102 @@ class Clip {
       fadeIn: time('fadeIn') ?? 0,
       fadeOut: time('fadeOut') ?? 0,
       still: time('still'),
+      kind: ClipKind.values.byName(json['kind'] as String? ?? 'video'),
     );
   }
+}
+
+/// A file brought into the project; the media bin lists these.
+class Media {
+  const Media({
+    required this.path,
+    required this.name,
+    this.kind = ClipKind.video,
+    this.seconds = 0,
+    this.hasAudio = false,
+    this.width = 0,
+    this.height = 0,
+  });
+
+  /// How long a photo is shown when it is added.
+  static const pictureSeconds = 3.0;
+
+  final String path, name;
+  final ClipKind kind;
+  final double seconds; // 0 for a picture
+  final bool hasAudio;
+  final int width, height; // 0 when unknown
+
+  Clip toClip() => kind == ClipKind.picture
+      ? Clip(
+          path: path,
+          name: name,
+          kind: kind,
+          start: 0,
+          end: pictureSeconds,
+          hasAudio: false,
+          still: 0,
+        )
+      : Clip(
+          path: path,
+          name: name,
+          kind: kind,
+          start: 0,
+          end: seconds,
+          hasAudio: hasAudio,
+        );
+
+  Media movedTo(String newPath) => Media(
+        path: newPath,
+        name: name,
+        kind: kind,
+        seconds: seconds,
+        hasAudio: hasAudio,
+        width: width,
+        height: height,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'path': path,
+        'name': name,
+        'kind': kind.name,
+        'seconds': seconds,
+        'hasAudio': hasAudio,
+        'width': width,
+        'height': height,
+      };
+
+  static Media fromJson(Map<String, dynamic> json) => Media(
+        path: json['path'] as String,
+        name: json['name'] as String,
+        kind: ClipKind.values.byName(json['kind'] as String),
+        seconds: (json['seconds'] as num).toDouble(),
+        hasAudio: json['hasAudio'] as bool,
+        width: json['width'] as int,
+        height: json['height'] as int,
+      );
+}
+
+/// The [stored] media and every file the [clips] use that is not among them,
+/// which covers projects saved before there was a media bin.
+List<Media> mediaOf(List<Media> stored, List<Clip> clips) {
+  final found = {for (final media in stored) media.path: media};
+  // Whole clips first: a freeze frame does not say how its file sounds.
+  for (final clip in [
+    ...clips.where((c) => !c.isStill),
+    ...clips.where((c) => c.isStill),
+  ]) {
+    found.putIfAbsent(
+        clip.path,
+        () => Media(
+              path: clip.path,
+              name: clip.name,
+              kind: clip.kind,
+              seconds: clip.isPicture ? 0 : clip.sourceLength,
+              hasAudio: clip.hasAudio,
+            ));
+  }
+  return [...found.values];
 }
 
 /// Ordered clips with undo and redo. Edits return false when they are ignored.
@@ -275,7 +379,7 @@ class Timeline {
   /// Holds the picture shown at timeline second [t] for [hold] seconds.
   bool freeze(double t, {double hold = 2}) {
     final i = indexAt(t);
-    if (i < 0 || _clips[i].isStill) return false;
+    if (i < 0 || _clips[i].isStill || _clips[i].isSound) return false;
     final clip = _clips[i];
     final local = (toTicks(t) - _startTick(i)).clamp(0, clip.durationTicks);
     final cutTick = clip.startTicks + (local * clip.speed).round();
@@ -289,6 +393,7 @@ class Timeline {
       sourceLength: clip.sourceLength,
       hasAudio: false,
       still: toSeconds(math.min(cutTick, lastPicture)),
+      kind: clip.kind,
     );
     final next = [..._clips];
     if (local < _minTicks) {
@@ -447,25 +552,34 @@ class Settings {
       );
 }
 
-String encodeProject(List<Clip> clips, Settings settings) => jsonEncode({
+String encodeProject(List<Clip> clips, Settings settings,
+        [List<Media> media = const []]) =>
+    jsonEncode({
       ...settings.toJson(),
       'version': projectVersion,
       'ticksPerSecond': ticksPerSecond,
       'clips': [for (final clip in clips) clip.toJson()],
+      'media': [for (final item in media) item.toJson()],
     });
 
-({List<Clip> clips, Settings settings}) decodeProject(String text) {
+({List<Clip> clips, Settings settings, List<Media> media}) decodeProject(
+    String text) {
   final data = jsonDecode(text) as Map<String, dynamic>;
   if ((data['version'] as int? ?? 1) > projectVersion) {
     throw const FormatException('Made by a newer version of the app');
   }
   final rate = data['ticksPerSecond'] as int? ?? ticksPerSecond;
+  final clips = [
+    for (final clip in data['clips'] as List)
+      Clip.fromJson(clip as Map<String, dynamic>, rate),
+  ];
   return (
-    clips: [
-      for (final clip in data['clips'] as List)
-        Clip.fromJson(clip as Map<String, dynamic>, rate),
-    ],
+    clips: clips,
     settings: Settings.fromJson(data),
+    media: mediaOf([
+      for (final item in data['media'] as List? ?? const [])
+        Media.fromJson(item as Map<String, dynamic>),
+    ], clips),
   );
 }
 

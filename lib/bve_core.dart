@@ -26,7 +26,7 @@ final class _Clip extends Struct {
   @Int32()
   external int hasAudio;
   @Int32()
-  external int reserved;
+  external int noPicture;
 }
 
 final class _Render extends Struct {
@@ -128,7 +128,7 @@ Pointer<_Clip> _nativeClip(Arena arena, Clip clip) {
     ..fadeOut = clip.fadeOut
     ..still = clip.still ?? -1.0
     ..hasAudio = clip.hasAudio ? 1 : 0
-    ..reserved = 0;
+    ..noPicture = clip.isSound ? 1 : 0;
   return native;
 }
 

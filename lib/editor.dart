@@ -36,6 +36,13 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   bool _canStop = false;
 
   Future<void> _saving = Future.value();
+  List<Media> _media = []; // the files of the project, for the media bin
+
+  static const _audioFiles = XTypeGroup(
+    label: 'Audio',
+    extensions: ['mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac'],
+    mimeTypes: ['audio/*'],
+  );
   late final Future<ProjectStore> _store =
       getApplicationSupportDirectory().then(ProjectStore.new);
 
@@ -67,7 +74,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
 
   /// Saves after every change. Writes are queued so they cannot overlap.
   void _save() {
-    final text = encodeProject(_timeline.clips, _settings);
+    final text = encodeProject(_timeline.clips, _settings, _media);
     _saving = _writeAfter(_saving, text);
   }
 
@@ -101,6 +108,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
     if (!mounted) return;
     // Clips whose files are gone stay, so that they can be relinked.
     _timeline.load(saved.project.clips);
+    _media = saved.project.media;
     setState(() => _settings = settings);
     if (saved.recovered) {
       _say('The project file was damaged. A recovery snapshot was opened.');
@@ -125,24 +133,39 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   Future<void> _relink() => _run('Relinking media', () async {
         for (final old in _missing) {
           final uses = [..._timeline.clips.where((c) => c.path == old)];
-          if (!await _confirm('"${uses.first.name}" is missing',
-              'Choose the video file for it.',
+          final kind = uses.first.kind;
+          if (!await _confirm(
+              '"${uses.first.name}" is missing', 'Choose its file.',
               yes: 'Choose')) {
             break;
           }
-          final picked = await _pickVideos();
-          if (picked.isEmpty) break;
-          final info = await probe(picked.first.path);
-          final needed = uses.map((c) => c.end).reduce(math.max);
-          if (info == null || !info.hasVideo) {
-            throw const MediaException('This file could not be read as a video');
+          final String path;
+          if (kind == ClipKind.picture) {
+            final photo = await _importPicture();
+            if (photo == null) break;
+            path = photo.path;
+          } else {
+            final picked = kind == ClipKind.sound
+                ? await _pickSound()
+                : (await _pickVideos()).firstOrNull;
+            if (picked == null) break;
+            final info = await probe(picked.path);
+            if (info == null ||
+                !(kind == ClipKind.sound ? info.hasAudio : info.hasVideo)) {
+              throw const MediaException('This file could not be read');
+            }
+            final needed = uses.map((c) => c.end).reduce(math.max);
+            if (info.seconds < needed - 0.1 ||
+                (!info.hasAudio && uses.any((c) => c.hasAudio))) {
+              throw const MediaException(
+                  'This is not the same file: it is shorter or has no sound');
+            }
+            path = await _kept(picked.path);
           }
-          if (info.seconds < needed - 0.1 ||
-              (!info.hasAudio && uses.any((c) => c.hasAudio))) {
-            throw const MediaException(
-                'This is not the same video: it is shorter or has no sound');
-          }
-          _timeline.relink(old, await _kept(picked.first.path));
+          _timeline.relink(old, path);
+          _media = [
+            for (final m in _media) m.path == old ? m.movedTo(path) : m,
+          ];
           _save();
         }
         if (!mounted) return;
@@ -197,6 +220,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
     if (!mounted) return;
     _preview.pause();
     _timeline.clear();
+    _media = [];
     _selected = null;
     _setSettings(Settings(
       vertical: _settings.vertical,
@@ -306,7 +330,8 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
     await _proxies.make(
         [
           for (final clip in _timeline.clips)
-            if (File(clip.path).existsSync()) clip.path,
+            if (clip.kind == ClipKind.video && File(clip.path).existsSync())
+              clip.path,
         ],
         _report);
   }
@@ -356,34 +381,111 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
           if (info == null || !info.hasVideo) {
             throw const MediaException('This file could not be read as a video');
           }
-          _timeline.add(Clip(
+          _append(Media(
             path: await _kept(video.path),
             name: video.name.isEmpty
                 ? 'Video ${_timeline.clips.length + 1}'
                 : video.name,
-            start: 0,
-            end: info.seconds,
+            seconds: info.seconds,
             hasAudio: info.hasAudio,
+            width: info.width,
+            height: info.height,
           ));
-          _save();
         }
-        if (!mounted || _timeline.clips.length == first) return;
-        setState(() => _selected = first);
-        await _preview.seek(_timeline.offsetOf(first));
-        if (_settings.proxy) {
-          await _makeProxies();
-          await _preview.refresh();
+        await _show(first);
+      });
+
+  Future<void> _addPicture() => _run('Adding photo', () async {
+        final photo = await _importPicture();
+        if (photo != null) await _place(photo);
+      });
+
+  /// Asks for a photo and copies it into the app; null when cancelled.
+  Future<Media?> _importPicture() async {
+    final String? path;
+    var name = '';
+    if (Platform.isAndroid) {
+      // The picker shrinks large photos first, which saves memory.
+      final file = await ImagePicker().pickImage(
+          source: ImageSource.gallery, maxWidth: 2160, maxHeight: 2160);
+      path = file?.path;
+    } else {
+      final file = await openFile(acceptedTypeGroups: const [
+        XTypeGroup(
+            label: 'Photo',
+            extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp']),
+      ]);
+      path = file?.path;
+      name = file?.name ?? '';
+    }
+    if (path == null) return null;
+    final saved = await savePicture(path);
+    final number = _media.where((m) => m.kind == ClipKind.picture).length + 1;
+    return Media(
+      path: saved.path,
+      name: name.isEmpty ? 'Photo $number' : name,
+      kind: ClipKind.picture,
+      width: saved.width,
+      height: saved.height,
+    );
+  }
+
+  Future<({String path, String name})?> _pickSound() async {
+    final file = await openFile(acceptedTypeGroups: const [_audioFiles]);
+    return file == null ? null : (path: file.path, name: file.name);
+  }
+
+  /// An audio file as a clip of its own (music behind the video is separate).
+  Future<void> _addSound() => _run('Adding audio', () async {
+        final picked = await _pickSound();
+        if (picked == null) return;
+        final info = await probe(picked.path);
+        if (info == null || !info.hasAudio) {
+          throw const MediaException('No sound could be read from this file');
         }
+        await _place(Media(
+          path: await _kept(picked.path),
+          name: picked.name,
+          kind: ClipKind.sound,
+          seconds: info.seconds,
+          hasAudio: true,
+        ));
+      });
+
+  /// Adds [media] to the end of the timeline and to the media bin.
+  void _append(Media media) {
+    if (!_media.any((m) => m.path == media.path)) _media.add(media);
+    _timeline.add(media.toClip());
+    _save();
+  }
+
+  /// Selects clip [i] and moves the playhead to it.
+  Future<void> _show(int i) async {
+    if (!mounted || i >= _timeline.clips.length) return;
+    setState(() => _selected = i);
+    await _preview.seek(_timeline.offsetOf(i));
+    if (_settings.proxy) {
+      await _makeProxies();
+      await _preview.refresh();
+    }
+  }
+
+  Future<void> _place(Media media) async {
+    _append(media);
+    await _show(_timeline.clips.length - 1);
+  }
+
+  void _openBin() => showMediaSheet(
+      context, mediaOf(_media, _timeline.clips), _thumbnails, (media) {
+        if (!File(media.path).existsSync()) {
+          _say('This file is missing');
+          return;
+        }
+        _run('Adding media', () => _place(media));
       });
 
   Future<void> _addMusic() => _run('Adding music', () async {
-        final file = await openFile(acceptedTypeGroups: const [
-          XTypeGroup(
-            label: 'Audio',
-            extensions: ['mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac'],
-            mimeTypes: ['audio/*'],
-          ),
-        ]);
+        final file = await openFile(acceptedTypeGroups: const [_audioFiles]);
         if (file == null) return;
         final info = await probe(file.path);
         if (info == null || !info.hasAudio) {
@@ -519,7 +621,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
     final max = math.max(10.0, clip.length);
     showSliderSheet(
       context,
-      title: 'Freeze frame length',
+      title: clip.isPicture ? 'Photo length' : 'Freeze frame length',
       value: clip.length,
       min: min,
       max: max,
@@ -776,9 +878,34 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         ),
       );
     }
+    Widget framed(Widget child) => DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            border: selected ? Border.all(color: accent, width: 2) : null,
+          ),
+          child: child,
+        );
+    final clip = _preview.current;
+    if (clip != null && clip.isPicture) {
+      return framed(SizedBox.expand(
+        child: Image.file(File(clip.path),
+            fit: BoxFit.contain,
+            gaplessPlayback: true,
+            errorBuilder: (context, error, stack) =>
+                const Center(child: Text('This photo is missing'))),
+      ));
+    }
     final problem = _preview.problem;
     if (problem != null) {
       return Center(child: Text(problem, textAlign: TextAlign.center));
+    }
+    if (clip != null && clip.isSound) {
+      return framed(Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Icon(Icons.music_note, size: 48, color: accent),
+          Text(clip.name, textAlign: TextAlign.center),
+        ]),
+      ));
     }
     final video = _preview.video;
     if (video == null) return const Center(child: CircularProgressIndicator());
@@ -876,7 +1003,10 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
     if (i == null) {
       tools = [
         _Tool(Icons.add_box_outlined, 'Add video', _addVideo),
-        _Tool(Icons.music_note_outlined, 'Audio', _openMusic),
+        _Tool(Icons.add_photo_alternate_outlined, 'Add photo', _addPicture),
+        _Tool(Icons.audio_file_outlined, 'Add audio', _addSound),
+        _Tool(Icons.video_library_outlined, 'Media', _openBin),
+        _Tool(Icons.music_note_outlined, 'Music', _openMusic),
         _Tool(
             Icons.aspect_ratio,
             'Canvas',
@@ -900,7 +1030,8 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         if (sound)
           _Tool(Icons.volume_up_outlined, 'Volume', () => _openVolume(i)),
         if (sound) _Tool(Icons.gradient, 'Fade', () => _openFade(i)),
-        if (!clip.isStill) _Tool(Icons.ac_unit, 'Freeze', () => _freeze(i)),
+        if (!clip.isStill && !clip.isSound)
+          _Tool(Icons.ac_unit, 'Freeze', () => _freeze(i)),
         if (clip.isStill)
           _Tool(Icons.timer_outlined, 'Duration', () => _openDuration(i)),
         if (sound)

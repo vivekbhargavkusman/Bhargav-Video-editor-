@@ -275,7 +275,7 @@ class _TimelineViewState extends State<TimelineView> {
                 size: 18, color: Colors.white70),
             const SizedBox(width: 6),
             Expanded(
-              child: Text(musicName ?? 'Add audio',
+              child: Text(musicName ?? 'Add music',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 13, color: Colors.white70)),
@@ -341,7 +341,12 @@ class _TimelineViewState extends State<TimelineView> {
         (clipWidth / _tile).ceil(), ((to - left) / _tile).ceil());
     for (var k = firstTile; k < lastTile; k++) {
       final time = clip.sourceAt((k + 0.5) * _tile / _scale);
-      final file = widget.thumbnails.picture(source, clip.sourceLength, time);
+      final file = switch (clip.kind) {
+        ClipKind.picture => clip.path,
+        ClipKind.sound => null,
+        ClipKind.video =>
+          widget.thumbnails.picture(source, clip.sourceLength, time),
+      };
       if (file != null) {
         tiles.add(Positioned(
           left: k * _tile,
@@ -349,7 +354,10 @@ class _TimelineViewState extends State<TimelineView> {
           width: _tile,
           height: _pictureHeight,
           child: Image.file(File(file),
-              fit: BoxFit.cover, cacheHeight: 96, gaplessPlayback: true),
+              fit: BoxFit.cover,
+              cacheHeight: 96,
+              gaplessPlayback: true,
+              errorBuilder: (context, error, stack) => const SizedBox()),
         ));
       }
     }
@@ -383,8 +391,20 @@ class _TimelineViewState extends State<TimelineView> {
           ),
         ),
         if (clip.isStill)
-          const Positioned(
-              right: 4, top: 4, child: Icon(Icons.ac_unit, size: 16)),
+          Positioned(
+              right: 4,
+              top: 4,
+              child: Icon(clip.isPicture ? Icons.image : Icons.ac_unit,
+                  size: 16)),
+        if (clip.isSound)
+          Positioned(
+              left: 6,
+              right: 6,
+              top: 24,
+              child: Text('♪ ${clip.name}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11))),
         if (clip.speed != 1)
           Positioned(
             left: 6,

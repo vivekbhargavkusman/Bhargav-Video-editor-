@@ -33,6 +33,13 @@ class Preview extends ChangeNotifier {
   bool _dirty = false;
   bool _disposed = false;
 
+  /// The clip on screen, or null while a trim handle shows another picture.
+  Clip? get current {
+    if (_peek != null) return null;
+    final i = timeline.indexAt(position);
+    return i < 0 ? null : timeline.clips[i];
+  }
+
   Future<void> seek(double seconds) async {
     _peek = null;
     position = seconds.clamp(0.0, timeline.duration);
@@ -143,6 +150,12 @@ class Preview extends ChangeNotifier {
       return;
     }
     final clip = timeline.clips[i];
+    if (clip.isPicture) {
+      // The editor shows the photo itself; the player only has to be quiet.
+      _running = null;
+      await video?.pause();
+      return;
+    }
     await _load(proxies.playable(clip.path));
     final player = video;
     if (player == null) return;

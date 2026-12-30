@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit_config.dart';
@@ -78,18 +79,66 @@ Future<String> runFFmpeg(List<String> args,
 }
 
 /// Length of a media file and what is in it, or null if it cannot be read.
-Future<({double seconds, bool hasVideo, bool hasAudio})?> probe(
-    String path) async {
+Future<
+    ({
+      double seconds,
+      bool hasVideo,
+      bool hasAudio,
+      int width,
+      int height,
+    })?> probe(String path) async {
   final session = await FFprobeKit.getMediaInformation(path);
   final info = session.getMediaInformation();
   final seconds = double.tryParse(info?.getDuration() ?? '');
   if (info == null || seconds == null || seconds <= 0) return null;
   final types = [for (final stream in info.getStreams()) stream.getType()];
+  var width = 0, height = 0;
+  for (final stream in info.getStreams()) {
+    if (stream.getType() != 'video') continue;
+    width = stream.getWidth() ?? 0;
+    height = stream.getHeight() ?? 0;
+    break;
+  }
   return (
     seconds: seconds,
     hasVideo: types.contains('video'),
     hasAudio: types.contains('audio'),
+    width: width,
+    height: height,
   );
+}
+
+/// Copies a photo into the app as an upright PNG on black, at most 2160 pixels
+/// on a side, so that the export shows what the preview shows: FFmpeg does not
+/// turn photos by their camera tag the way Flutter does.
+Future<({String path, int width, int height})> savePicture(
+    String source) async {
+  const maxSide = 2160;
+  final buffer = await ui.ImmutableBuffer.fromFilePath(source);
+  final codec = await ui.instantiateImageCodecWithSize(buffer,
+      getTargetSize: (width, height) {
+    final scale = math.min(1.0, maxSide / math.max(width, height));
+    return ui.TargetImageSize(
+        width: (width * scale).round(), height: (height * scale).round());
+  });
+  final decoded = (await codec.getNextFrame()).image;
+  final recorder = ui.PictureRecorder();
+  ui.Canvas(recorder)
+    ..drawColor(const ui.Color(0xFF000000), ui.BlendMode.src)
+    ..drawImage(decoded, ui.Offset.zero, ui.Paint());
+  final flat = await recorder
+      .endRecording()
+      .toImage(decoded.width, decoded.height);
+  final png = await flat.toByteData(format: ui.ImageByteFormat.png);
+  if (png == null) throw const MediaException('This photo could not be read');
+
+  final support = await getApplicationSupportDirectory();
+  final folder =
+      await Directory('${support.path}/media').create(recursive: true);
+  final file = '${folder.path}/${await fileKey(source)}.png';
+  await File('$file.part').writeAsBytes(png.buffer.asUint8List(), flush: true);
+  await File('$file.part').rename(file);
+  return (path: file, width: flat.width, height: flat.height);
 }
 
 /// A short name for a file that changes when the file changes, so cached
