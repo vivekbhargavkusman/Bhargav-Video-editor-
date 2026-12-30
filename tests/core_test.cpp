@@ -119,6 +119,11 @@ void test_segment() {
   BveRender clean = hd;
   clean.denoise = 1;
   CHECK(contains(after(segment(clip(), clean), "-filter_complex"), "afftdn"));
+  CHECK(!contains(after(segment(clip(), clean), "-filter_complex"), "agate"));
+
+  BveRender gated = hd;
+  gated.gate = 1;
+  CHECK(contains(after(segment(clip(), gated), "-filter_complex"), "agate"));
 
   BveClip silent = clip();
   silent.has_audio = 0;
