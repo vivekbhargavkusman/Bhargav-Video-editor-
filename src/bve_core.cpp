@@ -101,6 +101,12 @@ std::string video_graph(const BveClip& c, const BveRender& r, int64_t count) {
   constexpr std::string_view kSteady =
       "fps=30,tpad=stop_mode=clone:stop_duration=36000,"
       "trim=start=0,setpts=PTS-STARTPTS";
+  if (c.no_picture) {
+    return std::format(
+        "color=c=black:s={}x{}:r=30,trim=end_frame={},setsar=1,"
+        "format=yuv420p[v];",
+        r.width, r.height, count);
+  }
   if (c.still >= 0) {
     return std::format(
         "[0:v:0]{},trim=end_frame=1,{},tpad=stop_mode=clone:stop={}[v];", kSteady,
@@ -140,7 +146,7 @@ Result segment_args(const BveClip& c, const BveRender& r,
   if (!valid(r)) return std::unexpected(Error::render);
   const int64_t count = frames(c);
   const double seek = c.still >= 0 ? c.still : c.start;
-  return Args{"-y",
+  Args args{"-y",
               "-hide_banner",
               "-noaccurate_seek",
               "-ss",
@@ -164,6 +170,9 @@ Result segment_args(const BveClip& c, const BveRender& r,
               "-ar",
               "48000",
               std::string(output)};
+  // A sound file can be cut exactly where wanted.
+  if (c.no_picture) std::erase(args, "-noaccurate_seek");
+  return args;
 }
 
 std::string mix_graph(const BveMix& m) {

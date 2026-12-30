@@ -22,7 +22,7 @@ struct BveClip {
   double fade_out;  // audio fade out, as heard
   double still;     // source time of a freeze frame, negative for video
   int32_t has_audio;
-  int32_t reserved;
+  int32_t no_picture;  // the source is sound only
 };
 
 struct BveRender {
