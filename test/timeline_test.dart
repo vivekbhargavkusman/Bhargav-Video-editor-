@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:bhargav_video_editor/project_store.dart';
 import 'package:bhargav_video_editor/timeline.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -117,6 +119,45 @@ void main() {
     }
     expect(t.clips.length, 100);
     expect(t.duration, 10);
+  });
+
+  test('relink also fixes the undo history', () {
+    final t = Timeline()..add(clip);
+    t.split(4);
+    t.relink(clip.path, 'new.mp4');
+    expect(t.clips.map((c) => c.path), ['new.mp4', 'new.mp4']);
+    expect(t.undo(), isTrue);
+    expect(t.clips.single.path, 'new.mp4');
+  });
+
+  test('project file is saved, snapshotted and recovered', () async {
+    final folder = await Directory.systemTemp.createTemp('bve');
+    final store = ProjectStore(folder);
+    expect(await store.load(), isNull);
+    await store.save(encodeProject([clip], const Settings(noiseGate: true)));
+    await store.snapshot();
+    await store.file.writeAsString('damaged');
+    final found = await store.load();
+    expect(found!.recovered, isTrue);
+    expect(found.project.settings.noiseGate, isTrue);
+    expect(await File('${folder.path}/unreadable.vexproj').readAsString(),
+        'damaged');
+    expect((await store.load())!.recovered, isFalse);
+    await folder.delete(recursive: true);
+  });
+
+  test('a project from version 0.5 is carried over', () async {
+    final folder = await Directory.systemTemp.createTemp('bve');
+    await File('${folder.path}/project.json')
+        .writeAsString(encodeProject([clip], const Settings()));
+    final found = await ProjectStore(folder).load();
+    expect(found!.project.clips.single.path, clip.path);
+    await folder.delete(recursive: true);
+  });
+
+  test('a project from a newer version is not opened', () {
+    expect(() => decodeProject('{"version": 99, "clips": []}'),
+        throwsFormatException);
   });
 
   test('time is shown as minutes, seconds and tenths', () {
