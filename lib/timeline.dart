@@ -1,43 +1,69 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
-/// One piece of a source video on the timeline. Times are in seconds.
+/// Timeline time is kept in whole ticks, [ticksPerSecond] to the second, so
+/// that adding clips never drifts. One frame at 24, 25, 30, 50, 60 or
+/// 30000/1001 fps and one sample at 44.1, 48 or 96 kHz are whole ticks.
+const ticksPerSecond = 705600000;
+
+int toTicks(double seconds) => (seconds * ticksPerSecond).round();
+double toSeconds(int ticks) => ticks / ticksPerSecond;
+
+/// One piece of a source video on the timeline. Times are stored in ticks and
+/// read as seconds.
 class Clip {
+  // `+ 0.5) ~/ 1` rounds like toTicks and keeps the constructor const.
   const Clip({
     required this.path,
     required this.name,
-    required this.start,
-    required this.end,
+    required double start,
+    required double end,
     required this.hasAudio,
     double? sourceLength,
     this.speed = 1,
     this.volume = 1,
-    this.fadeIn = 0,
-    this.fadeOut = 0,
-    this.still,
-  }) : sourceLength = sourceLength ?? end;
+    double fadeIn = 0,
+    double fadeOut = 0,
+    double? still,
+  })  : startTicks = (start * ticksPerSecond + 0.5) ~/ 1,
+        endTicks = (end * ticksPerSecond + 0.5) ~/ 1,
+        sourceTicks = ((sourceLength ?? end) * ticksPerSecond + 0.5) ~/ 1,
+        fadeInTicks = (fadeIn * ticksPerSecond + 0.5) ~/ 1,
+        fadeOutTicks = (fadeOut * ticksPerSecond + 0.5) ~/ 1,
+        stillTicks =
+            still == null ? null : (still * ticksPerSecond + 0.5) ~/ 1;
 
   final String path, name;
 
   /// Part of the source that is used. A freeze frame runs from 0 to the time
   /// it is held.
-  final double start, end;
+  final int startTicks, endTicks;
 
   /// Full length of the source file.
-  final double sourceLength;
+  final int sourceTicks;
   final bool hasAudio;
-  final double speed, volume, fadeIn, fadeOut;
+  final double speed, volume;
+  final int fadeInTicks, fadeOutTicks;
 
   /// Source time of the picture held by a freeze frame; null for video.
-  final double? still;
+  final int? stillTicks;
+
+  // In seconds, for the preview, the screens and the engine.
+  double get start => toSeconds(startTicks);
+  double get end => toSeconds(endTicks);
+  double get sourceLength => toSeconds(sourceTicks);
+  double get fadeIn => toSeconds(fadeInTicks);
+  double get fadeOut => toSeconds(fadeOutTicks);
+  double? get still => stillTicks == null ? null : toSeconds(stillTicks!);
 
   bool get isStill => still != null;
 
   /// Seconds of source used.
-  double get length => end - start;
+  double get length => toSeconds(endTicks - startTicks);
 
-  /// Seconds the clip takes on the timeline.
-  double get duration => length / speed;
+  /// Time the clip takes on the timeline.
+  int get durationTicks => ((endTicks - startTicks) / speed).round();
+  double get duration => toSeconds(durationTicks);
 
   /// Source time shown [local] seconds after the clip starts on the timeline.
   double sourceAt(double local) =>
@@ -86,35 +112,41 @@ class Clip {
   Map<String, dynamic> toJson() => {
         'path': path,
         'name': name,
-        'start': start,
-        'end': end,
-        'sourceLength': sourceLength,
+        'startTicks': startTicks,
+        'endTicks': endTicks,
+        'sourceLengthTicks': sourceTicks,
         'hasAudio': hasAudio,
         'speed': speed,
         'volume': volume,
-        'fadeIn': fadeIn,
-        'fadeOut': fadeOut,
-        if (still != null) 'still': still,
+        'fadeInTicks': fadeInTicks,
+        'fadeOutTicks': fadeOutTicks,
+        if (stillTicks != null) 'stillTicks': stillTicks,
       };
 
-  /// Also reads projects saved by version 0.4, which only had path, name,
-  /// start, end and hasAudio.
-  static Clip fromJson(Map<String, dynamic> json) {
+  /// Reads a saved clip. [rate] is the ticks per second of the file. Projects
+  /// saved before ticks have the same names without "Ticks", in seconds, and
+  /// version 0.4 had only path, name, start, end and hasAudio.
+  static Clip fromJson(Map<String, dynamic> json, [int rate = ticksPerSecond]) {
+    double? time(String key) {
+      final ticks = json['${key}Ticks'] as num?;
+      return ticks != null ? ticks / rate : (json[key] as num?)?.toDouble();
+    }
+
     double read(String key, double otherwise) =>
         (json[key] as num?)?.toDouble() ?? otherwise;
-    final end = read('end', 0);
+    final end = time('end') ?? 0;
     return Clip(
       path: json['path'] as String,
       name: json['name'] as String,
-      start: read('start', 0),
+      start: time('start') ?? 0,
       end: end,
-      sourceLength: read('sourceLength', end),
+      sourceLength: time('sourceLength') ?? end,
       hasAudio: json['hasAudio'] as bool,
       speed: read('speed', 1),
       volume: read('volume', 1),
-      fadeIn: read('fadeIn', 0),
-      fadeOut: read('fadeOut', 0),
-      still: (json['still'] as num?)?.toDouble(),
+      fadeIn: time('fadeIn') ?? 0,
+      fadeOut: time('fadeOut') ?? 0,
+      still: time('still'),
     );
   }
 }
@@ -128,6 +160,8 @@ class Timeline {
   static const minStill = 0.2;
   static const maxStill = 60.0;
 
+  static const _minTicks = ticksPerSecond ~/ 10; // minLength
+
   List<Clip> _clips = const [];
   final _undo = <List<Clip>>[];
   final _redo = <List<Clip>>[];
@@ -138,20 +172,24 @@ class Timeline {
   bool get canRedo => _redo.isNotEmpty;
 
   /// Timeline second at which clip [i] starts.
-  double offsetOf(int i) {
-    var offset = 0.0;
+  double offsetOf(int i) => toSeconds(_startTick(i));
+
+  int _startTick(int i) {
+    var tick = 0;
     for (var k = 0; k < i && k < _clips.length; k++) {
-      offset += _clips[k].duration;
+      tick += _clips[k].durationTicks;
     }
-    return offset;
+    return tick;
   }
 
   /// Index of the clip shown at timeline second [t], or -1 when empty.
   int indexAt(double t) {
-    var end = 0.0;
+    final tick = toTicks(t);
+    var end = 0;
     for (var i = 0; i < _clips.length; i++) {
-      end += _clips[i].duration;
-      if (t < end - 0.0005) return i;
+      end += _clips[i].durationTicks;
+      // Half a millisecond of slack: players report whole milliseconds.
+      if (tick < end - ticksPerSecond ~/ 2000) return i;
     }
     return _clips.length - 1;
   }
@@ -170,9 +208,11 @@ class Timeline {
     final i = indexAt(t);
     if (i < 0) return false;
     final clip = _clips[i];
-    final local = t - offsetOf(i);
-    if (local < minLength || clip.duration - local < minLength) return false;
-    final cut = clip.start + local * clip.speed;
+    final local = toTicks(t) - _startTick(i);
+    if (local < _minTicks || clip.durationTicks - local < _minTicks) {
+      return false;
+    }
+    final cut = toSeconds(clip.startTicks + (local * clip.speed).round());
     _commit([..._clips]
       ..replaceRange(i, i + 1, [
         clip.copyWith(end: cut, fadeOut: 0),
@@ -191,9 +231,11 @@ class Timeline {
     final i = indexAt(t);
     if (i < 0) return false;
     final clip = _clips[i];
-    final local = t - offsetOf(i);
-    if (local < minLength || clip.duration - local < minLength) return false;
-    final cut = clip.start + local * clip.speed;
+    final local = toTicks(t) - _startTick(i);
+    if (local < _minTicks || clip.durationTicks - local < _minTicks) {
+      return false;
+    }
+    final cut = toSeconds(clip.startTicks + (local * clip.speed).round());
     return update(
         i, keepStart ? clip.copyWith(end: cut) : clip.copyWith(start: cut));
   }
@@ -217,8 +259,10 @@ class Timeline {
     final i = indexAt(t);
     if (i < 0 || _clips[i].isStill) return false;
     final clip = _clips[i];
-    final local = (t - offsetOf(i)).clamp(0.0, clip.duration);
-    final lastPicture = math.max(clip.start, clip.end - 1 / 30);
+    final local = (toTicks(t) - _startTick(i)).clamp(0, clip.durationTicks);
+    final cutTick = clip.startTicks + (local * clip.speed).round();
+    final lastPicture =
+        math.max(clip.startTicks, clip.endTicks - ticksPerSecond ~/ 30);
     final frozen = Clip(
       path: clip.path,
       name: clip.name,
@@ -226,15 +270,15 @@ class Timeline {
       end: hold,
       sourceLength: clip.sourceLength,
       hasAudio: false,
-      still: math.min(clip.start + local * clip.speed, lastPicture),
+      still: toSeconds(math.min(cutTick, lastPicture)),
     );
     final next = [..._clips];
-    if (local < minLength) {
+    if (local < _minTicks) {
       next.insert(i, frozen);
-    } else if (clip.duration - local < minLength) {
+    } else if (clip.durationTicks - local < _minTicks) {
       next.insert(i + 1, frozen);
     } else {
-      final cut = clip.start + local * clip.speed;
+      final cut = toSeconds(cutTick);
       next.replaceRange(i, i + 1, [
         clip.copyWith(end: cut, fadeOut: 0),
         frozen,
@@ -374,15 +418,17 @@ class Settings {
 
 String encodeProject(List<Clip> clips, Settings settings) => jsonEncode({
       ...settings.toJson(),
+      'ticksPerSecond': ticksPerSecond,
       'clips': [for (final clip in clips) clip.toJson()],
     });
 
 ({List<Clip> clips, Settings settings}) decodeProject(String text) {
   final data = jsonDecode(text) as Map<String, dynamic>;
+  final rate = data['ticksPerSecond'] as int? ?? ticksPerSecond;
   return (
     clips: [
       for (final clip in data['clips'] as List)
-        Clip.fromJson(clip as Map<String, dynamic>),
+        Clip.fromJson(clip as Map<String, dynamic>, rate),
     ],
     settings: Settings.fromJson(data),
   );
