@@ -10,6 +10,7 @@ import 'package:video_player/video_player.dart';
 
 import 'media.dart';
 import 'preview.dart';
+import 'project_store.dart';
 import 'sheets.dart';
 import 'timeline.dart';
 import 'timeline_view.dart';
@@ -35,6 +36,8 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   bool _canStop = false;
 
   Future<void> _saving = Future.value();
+  late final Future<ProjectStore> _store =
+      getApplicationSupportDirectory().then(ProjectStore.new);
 
   @override
   void initState() {
@@ -62,9 +65,6 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
 
   // ---- Project ----
 
-  Future<File> _projectFile() async =>
-      File('${(await getApplicationSupportDirectory()).path}/project.json');
-
   /// Saves after every change. Writes are queued so they cannot overlap.
   void _save() {
     final text = encodeProject(_timeline.clips, _settings);
@@ -74,34 +74,40 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   Future<void> _writeAfter(Future<void> previous, String text) async {
     await previous;
     try {
-      final file = await _projectFile();
-      // Writing aside first means a crash cannot leave half a project file.
-      final partial = File('${file.path}.tmp');
-      await partial.writeAsString(text, flush: true);
-      await partial.rename(file.path);
+      await (await _store).save(text);
     } catch (error) {
       _say('The project could not be saved: $error');
     }
   }
 
+  Future<void> _snapshot() async {
+    try {
+      await _saving;
+      await (await _store).snapshot();
+    } on FileSystemException catch (error) {
+      _say('No recovery snapshot was made: ${error.message}');
+    }
+  }
+
   Future<void> _restore() async {
-    final file = await _projectFile();
-    if (!await file.exists()) return;
-    final project = decodeProject(await file.readAsString());
-    final found = [
-      for (final clip in project.clips)
-        if (await File(clip.path).exists()) clip,
-    ];
-    var settings = project.settings;
+    final saved = await (await _store).load();
+    if (saved == null) return;
+    await _snapshot();
+    var settings = saved.project.settings;
     final music = settings.musicPath;
     if (music != null && !await File(music).exists()) {
       settings = settings.copyWith(removeMusic: true);
     }
     if (!mounted) return;
-    _timeline.load(found);
+    // Clips whose files are gone stay, so that they can be relinked.
+    _timeline.load(saved.project.clips);
     setState(() => _settings = settings);
-    final missing = project.clips.length - found.length;
-    if (missing > 0) _say('$missing clip files were not found');
+    if (saved.recovered) {
+      _say('The project file was damaged. A recovery snapshot was opened.');
+    }
+    if (_missing.isNotEmpty) {
+      _say('Some media is missing. Tap the project name to relink it.');
+    }
     _proxies.enabled = settings.proxy;
     await _preview.seek(0);
     if (settings.proxy) {
@@ -109,6 +115,41 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
       await _preview.refresh();
     }
   }
+
+  /// Source files of the timeline that are no longer there.
+  List<String> get _missing => [
+        for (final path in {for (final clip in _timeline.clips) clip.path})
+          if (!File(path).existsSync()) path,
+      ];
+
+  Future<void> _relink() => _run('Relinking media', () async {
+        for (final old in _missing) {
+          final uses = [..._timeline.clips.where((c) => c.path == old)];
+          if (!await _confirm('"${uses.first.name}" is missing',
+              'Choose the video file for it.',
+              yes: 'Choose')) {
+            break;
+          }
+          final picked = await _pickVideos();
+          if (picked.isEmpty) break;
+          final info = await probe(picked.first.path);
+          final needed = uses.map((c) => c.end).reduce(math.max);
+          if (info == null || !info.hasVideo) {
+            throw const MediaException('This file could not be read as a video');
+          }
+          if (info.seconds < needed - 0.1 ||
+              (!info.hasAudio && uses.any((c) => c.hasAudio))) {
+            throw const MediaException(
+                'This is not the same video: it is shorter or has no sound');
+          }
+          _timeline.relink(old, await _kept(picked.first.path));
+          _save();
+        }
+        if (!mounted) return;
+        setState(() {});
+        if (_settings.proxy) await _makeProxies();
+        await _preview.refresh();
+      });
 
   void _setSettings(Settings settings) {
     setState(() => _settings = settings);
@@ -152,6 +193,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         )) {
       return;
     }
+    await _snapshot();
     if (!mounted) return;
     _preview.pause();
     _timeline.clear();
@@ -160,6 +202,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
       vertical: _settings.vertical,
       resolution: _settings.resolution,
       proxy: _settings.proxy,
+      copyMedia: _settings.copyMedia,
     ));
     await _preview.seek(0);
   }
@@ -261,23 +304,52 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
     if (!mounted) return;
     setState(() => _canStop = true);
     await _proxies.make(
-        [for (final clip in _timeline.clips) clip.path], _report);
+        [
+          for (final clip in _timeline.clips)
+            if (File(clip.path).existsSync()) clip.path,
+        ],
+        _report);
   }
 
   // ---- Adding media ----
 
+  Future<List<({String path, String name})>> _pickVideos() async {
+    if (Platform.isAndroid) {
+      final file = await ImagePicker().pickVideo(source: ImageSource.gallery);
+      return file == null ? [] : [(path: file.path, name: '')];
+    }
+    final files = await openFiles(acceptedTypeGroups: const [
+      XTypeGroup(label: 'Video', extensions: ['mp4', 'mkv', 'mov']),
+    ]);
+    return [for (final f in files) (path: f.path, name: f.name)];
+  }
+
+  /// A copy inside the app, so that the project does not depend on a file that
+  /// can disappear. Android's picker already gives a temporary copy, which is
+  /// moved; on Windows keeping a copy is a choice.
+  Future<String> _kept(String path) async {
+    if (!Platform.isAndroid && !_settings.copyMedia) return path;
+    final support = await getApplicationSupportDirectory();
+    final folder =
+        await Directory('${support.path}/media').create(recursive: true);
+    final name = path.split(Platform.pathSeparator).last;
+    final dot = name.lastIndexOf('.');
+    final suffix = dot < 0 ? '' : name.substring(dot);
+    final copy = '${folder.path}/${await fileKey(path)}$suffix';
+    if (await File(copy).exists()) return copy;
+    if (Platform.isAndroid) {
+      try {
+        return (await File(path).rename(copy)).path;
+      } on FileSystemException {
+        // Another storage volume: copy below.
+      }
+    }
+    final partial = await File(path).copy('$copy.part');
+    return (await partial.rename(copy)).path;
+  }
+
   Future<void> _addVideo() => _run('Adding video', () async {
-        final List<({String path, String name})> picked;
-        if (Platform.isAndroid) {
-          final file =
-              await ImagePicker().pickVideo(source: ImageSource.gallery);
-          picked = file == null ? [] : [(path: file.path, name: '')];
-        } else {
-          final files = await openFiles(acceptedTypeGroups: const [
-            XTypeGroup(label: 'Video', extensions: ['mp4', 'mkv', 'mov']),
-          ]);
-          picked = [for (final f in files) (path: f.path, name: f.name)];
-        }
+        final picked = await _pickVideos();
         final first = _timeline.clips.length;
         for (final video in picked) {
           final info = await probe(video.path);
@@ -285,7 +357,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
             throw const MediaException('This file could not be read as a video');
           }
           _timeline.add(Clip(
-            path: video.path,
+            path: await _kept(video.path),
             name: video.name.isEmpty
                 ? 'Video ${_timeline.clips.length + 1}'
                 : video.name,
@@ -499,6 +571,10 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
       _say('Add a video first');
       return;
     }
+    if (_missing.isNotEmpty) {
+      _say('Relink the missing media first (tap the project name)');
+      return;
+    }
     await _run('Exporting', () async {
       final clips = _timeline.clips;
       final title =
@@ -617,6 +693,17 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
                       value: _rename, child: const Text('Rename project')),
                   PopupMenuItem(
                       value: _newProject, child: const Text('New project')),
+                  if (_missing.isNotEmpty)
+                    PopupMenuItem(
+                        value: _relink,
+                        child: const Text('Relink missing media')),
+                  if (!Platform.isAndroid)
+                    CheckedPopupMenuItem(
+                      checked: _settings.copyMedia,
+                      value: () => _setSettings(_settings.copyWith(
+                          copyMedia: !_settings.copyMedia)),
+                      child: const Text('Keep a copy of added videos'),
+                    ),
                 ],
                 child: Padding(
                   padding: const EdgeInsets.all(8),
@@ -716,13 +803,17 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
           builder: (context, child) => Stack(
             alignment: Alignment.center,
             children: [
-              Text(
-                '${formatTime(_preview.position)} / '
-                '${formatTime(_timeline.duration)}',
-                style: TextStyle(
-                    fontSize: 13,
-                    fontFeatures: [FontFeature.tabularFigures()]),
-              ),
+              Row(mainAxisSize: MainAxisSize.min, children: [
+                _frameButton('Previous frame', Icons.skip_previous, -1),
+                Text(
+                  '${formatTime(_preview.position)} / '
+                  '${formatTime(_timeline.duration)}',
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontFeatures: [FontFeature.tabularFigures()]),
+                ),
+                _frameButton('Next frame', Icons.skip_next, 1),
+              ]),
               Align(
                 alignment: Alignment.centerLeft,
                 child: IconButton(
@@ -761,6 +852,23 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
           ),
         ),
       );
+
+  Widget _frameButton(String tooltip, IconData icon, int frames) => IconButton(
+        tooltip: tooltip,
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints(minWidth: 32, minHeight: 40),
+        iconSize: 20,
+        icon: Icon(icon),
+        onPressed: _timeline.clips.isEmpty ? null : () => _step(frames),
+      );
+
+  /// Moves the playhead by frames of the exported video (30 a second).
+  Future<void> _step(int frames) async {
+    await _preview.pause();
+    final last = (_timeline.duration * 30).round();
+    final frame = (_preview.position * 30).round() + frames;
+    await _preview.seek(frame.clamp(0, last) / 30);
+  }
 
   /// Tools for the selected clip, or for the whole project.
   Widget _toolbar(int? i) {

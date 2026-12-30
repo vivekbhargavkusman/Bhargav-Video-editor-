@@ -218,6 +218,12 @@ void showCleanupSheet(BuildContext context, Settings settings,
         onChanged: (v) => change(current.copyWith(denoise: v)),
       ),
       SwitchListTile(
+        title: const Text('Noise gate'),
+        subtitle: const Text('Quietens faint sound between words'),
+        value: current.noiseGate,
+        onChanged: (v) => change(current.copyWith(noiseGate: v)),
+      ),
+      SwitchListTile(
         title: const Text('Normalize volume'),
         subtitle: const Text('Brings speech to a standard loudness'),
         value: current.normalize,

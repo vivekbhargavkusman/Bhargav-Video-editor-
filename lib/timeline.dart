@@ -6,6 +6,9 @@ import 'dart:math' as math;
 /// 30000/1001 fps and one sample at 44.1, 48 or 96 kHz are whole ticks.
 const ticksPerSecond = 705600000;
 
+/// Raised when a saved project can no longer be read by older versions.
+const projectVersion = 2;
+
 int toTicks(double seconds) => (seconds * ticksPerSecond).round();
 double toSeconds(int ticks) => ticks / ticksPerSecond;
 
@@ -70,6 +73,7 @@ class Clip {
       still ?? (start + local * speed).clamp(start, end);
 
   Clip copyWith({
+    String? path,
     double? start,
     double? end,
     double? speed,
@@ -78,7 +82,7 @@ class Clip {
     double? fadeOut,
   }) =>
       Clip(
-        path: path,
+        path: path ?? this.path,
         name: name,
         start: start ?? this.start,
         end: end ?? this.end,
@@ -195,6 +199,20 @@ class Timeline {
   }
 
   /// Replaces everything without an undo step, for opening a saved project.
+  /// Points every clip that used [from] at [to], in the undo history too, so
+  /// that undo does not bring a missing file back.
+  void relink(String from, String to) {
+    List<Clip> moved(List<Clip> clips) => [
+          for (final c in clips) c.path == from ? c.copyWith(path: to) : c,
+        ];
+    _clips = moved(_clips);
+    for (final history in [_undo, _redo]) {
+      for (var i = 0; i < history.length; i++) {
+        history[i] = moved(history[i]);
+      }
+    }
+  }
+
   void load(List<Clip> clips) {
     _clips = List.unmodifiable(clips);
     _undo.clear();
@@ -345,10 +363,15 @@ class Settings {
     this.musicName = '',
     this.musicVolume = 0.3,
     this.duck = true,
+    this.noiseGate = false,
+    this.copyMedia = false,
   });
 
   final String title, musicName;
-  final bool vertical, denoise, normalize, proxy, duck;
+  final bool vertical, denoise, normalize, proxy, duck, noiseGate;
+
+  /// Keep a copy of added videos inside the app (Android always does).
+  final bool copyMedia;
 
   /// 720 or 1080.
   final int resolution;
@@ -374,6 +397,8 @@ class Settings {
     String? musicName,
     double? musicVolume,
     bool? duck,
+    bool? noiseGate,
+    bool? copyMedia,
     bool removeMusic = false,
   }) =>
       Settings(
@@ -387,6 +412,8 @@ class Settings {
         musicName: removeMusic ? '' : musicName ?? this.musicName,
         musicVolume: musicVolume ?? this.musicVolume,
         duck: duck ?? this.duck,
+        noiseGate: noiseGate ?? this.noiseGate,
+        copyMedia: copyMedia ?? this.copyMedia,
       );
 
   Map<String, dynamic> toJson() => {
@@ -400,6 +427,8 @@ class Settings {
         'musicName': musicName,
         'musicVolume': musicVolume,
         'duck': duck,
+        'noiseGate': noiseGate,
+        'copyMedia': copyMedia,
       };
 
   static Settings fromJson(Map<String, dynamic> json) => Settings(
@@ -413,17 +442,23 @@ class Settings {
         musicName: json['musicName'] as String? ?? '',
         musicVolume: (json['musicVolume'] as num?)?.toDouble() ?? 0.3,
         duck: json['duck'] as bool? ?? true,
+        noiseGate: json['noiseGate'] as bool? ?? false,
+        copyMedia: json['copyMedia'] as bool? ?? false,
       );
 }
 
 String encodeProject(List<Clip> clips, Settings settings) => jsonEncode({
       ...settings.toJson(),
+      'version': projectVersion,
       'ticksPerSecond': ticksPerSecond,
       'clips': [for (final clip in clips) clip.toJson()],
     });
 
 ({List<Clip> clips, Settings settings}) decodeProject(String text) {
   final data = jsonDecode(text) as Map<String, dynamic>;
+  if ((data['version'] as int? ?? 1) > projectVersion) {
+    throw const FormatException('Made by a newer version of the app');
+  }
   final rate = data['ticksPerSecond'] as int? ?? ticksPerSecond;
   return (
     clips: [

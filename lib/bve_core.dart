@@ -37,7 +37,7 @@ final class _Render extends Struct {
   @Int32()
   external int denoise;
   @Int32()
-  external int reserved;
+  external int gate;
 }
 
 final class _Mix extends Struct {
@@ -144,6 +144,7 @@ abstract final class Engine {
     required int width,
     required int height,
     required bool denoise,
+    bool gate = false,
   }) {
     return using((arena) {
       final render = arena<_Render>();
@@ -151,7 +152,7 @@ abstract final class Engine {
         ..width = width
         ..height = height
         ..denoise = denoise ? 1 : 0
-        ..reserved = 0;
+        ..gate = gate ? 1 : 0;
       final native = _nativeClip(arena, clip);
       final from = input.toNativeUtf8(allocator: arena);
       final to = output.toNativeUtf8(allocator: arena);

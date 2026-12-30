@@ -243,6 +243,7 @@ Future<({File video, double seconds})> renderVideo(
         width: size.width,
         height: size.height,
         denoise: settings.denoise,
+        gate: settings.noiseGate,
       ),
       onTime: (t) =>
           report((i + (t * 30 / count).clamp(0.0, 1.0)) / steps, stage),
