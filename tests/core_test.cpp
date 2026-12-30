@@ -125,6 +125,12 @@ void test_segment() {
   gated.gate = 1;
   CHECK(contains(after(segment(clip(), gated), "-filter_complex"), "agate"));
 
+  BveClip sound = clip();
+  sound.no_picture = 1;
+  CHECK(contains(after(segment(sound), "-filter_complex"), "color=c=black"));
+  CHECK(!has(segment(sound), "-noaccurate_seek"));
+  CHECK(has(segment(clip()), "-noaccurate_seek"));
+
   BveClip silent = clip();
   silent.has_audio = 0;
   graph = after(segment(silent, clean), "-filter_complex");
