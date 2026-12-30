@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:bhargav_video_editor/timeline.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -93,6 +95,28 @@ void main() {
     expect(t.clips, isEmpty);
     t.undo();
     expect(t.clips.length, 1);
+  });
+
+  test('timeline time is exact whole ticks', () {
+    expect(toTicks(1001 / 30000), 23543520); // one frame at 29.97 fps
+    expect(toTicks(1 / 44100), 16000); // one audio sample
+    // With decimal seconds 0.1 + 0.2 is not 0.3.
+    final t = Timeline()
+      ..add(clip.copyWith(end: 0.1))
+      ..add(clip.copyWith(end: 0.2));
+    expect(t.duration, 0.3);
+    final saved = jsonDecode(encodeProject(t.clips, const Settings()));
+    expect(saved['ticksPerSecond'], ticksPerSecond);
+    expect(saved['clips'][0]['endTicks'], 70560000);
+  });
+
+  test('many cuts keep the length exact', () {
+    final t = Timeline()..add(clip);
+    for (var k = 1; k < 100; k++) {
+      expect(t.split(k * 0.1), isTrue);
+    }
+    expect(t.clips.length, 100);
+    expect(t.duration, 10);
   });
 
   test('time is shown as minutes, seconds and tenths', () {
