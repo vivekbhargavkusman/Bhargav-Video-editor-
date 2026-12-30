@@ -42,6 +42,11 @@ jobs:
         with:
           channel: stable
       - run: flutter create . --platforms=android --project-name bhargav_video_editor
+      # The name shown under the icon. grep fails the build if it did not change.
+      - run: |
+          manifest=android/app/src/main/AndroidManifest.xml
+          sed -i 's/android:label="bhargav_video_editor"/android:label="Bhargav Video Editor"/' "$manifest"
+          grep -q 'android:label="Bhargav Video Editor"' "$manifest"
       # more than one plugin may ship libc++_shared.so
       - run: |
           printf '\nandroid {\n    packaging {\n        jniLibs {\n            pickFirsts += "**/libc++_shared.so"\n        }\n    }\n}\n' >> android/app/build.gradle.kts
@@ -102,4 +107,5 @@ jobs:
         with:
           name: android-apk
           path: build/app/outputs/flutter-apk/*-release.apk
+
           
