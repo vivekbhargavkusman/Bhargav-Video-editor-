@@ -47,6 +47,24 @@ jobs:
           manifest=android/app/src/main/AndroidManifest.xml
           sed -i 's/android:label="bhargav_video_editor"/android:label="Bhargav Video Editor"/' "$manifest"
           grep -q 'android:label="Bhargav Video Editor"' "$manifest"
+      # Screen recording: our Kotlin files, permissions and the service.
+      - run: |
+          src=android/app/src/main/kotlin/com/example/bhargav_video_editor
+          test -f "$src/MainActivity.kt"
+          cp platform/android/*.kt "$src/"
+          python3 - <<'EOF'
+          path = 'android/app/src/main/AndroidManifest.xml'
+          text = open(path).read()
+          names = ['RECORD_AUDIO', 'POST_NOTIFICATIONS', 'FOREGROUND_SERVICE',
+                   'FOREGROUND_SERVICE_MEDIA_PROJECTION', 'FOREGROUND_SERVICE_MICROPHONE']
+          permissions = ''.join(f'    <uses-permission android:name="android.permission.{n}"/>\n' for n in names)
+          service = ('        <service android:name=".ScreenRecordService" android:exported="false"\n'
+                     '            android:foregroundServiceType="mediaProjection|microphone"/>\n')
+          text = text.replace('<application', permissions + '    <application', 1)
+          text = text.replace('</application>', service + '    </application>', 1)
+          assert permissions in text and service in text
+          open(path, 'w').write(text)
+          EOF
       # more than one plugin may ship libc++_shared.so
       - run: |
           printf '\nandroid {\n    packaging {\n        jniLibs {\n            pickFirsts += "**/libc++_shared.so"\n        }\n    }\n}\n' >> android/app/build.gradle.kts
