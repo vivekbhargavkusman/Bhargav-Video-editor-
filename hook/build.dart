@@ -17,8 +17,13 @@ void main(List<String> args) async {
       std: os == OS.windows ? 'c++latest' : 'c++23',
       // Linked in statically so it cannot clash with other plugins.
       cppLinkStdLib: os == OS.android ? 'c++_static' : null,
+      // Android keeps maths functions such as pow in their own library. Without
+      // it the engine builds but cannot be loaded on the phone.
+      libraries: [if (os == OS.android) 'm'],
       flags: [
         if (os == OS.windows) ...['/EHsc', '/utf-8'],
+        // A function that is missing now fails the build, not the app.
+        if (os == OS.android) '-Wl,--no-undefined',
       ],
     );
     await builder.run(input: input, output: output);
