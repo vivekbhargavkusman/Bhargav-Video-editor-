@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
@@ -11,6 +12,7 @@ import 'package:video_player/video_player.dart';
 import 'media.dart';
 import 'preview.dart';
 import 'project_store.dart';
+import 'recorder.dart';
 import 'sheets.dart';
 import 'timeline.dart';
 import 'timeline_view.dart';
@@ -37,6 +39,8 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
 
   Future<void> _saving = Future.value();
   List<Media> _media = []; // the files of the project, for the media bin
+  bool _recording = false; // the screen is being recorded
+  bool _ready = false; // the project is open
 
   static const _audioFiles = XTypeGroup(
     label: 'Audio',
@@ -50,8 +54,11 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _run('Opening your project', _restore));
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await _run('Opening your project', _restore);
+      _ready = true;
+      await _collectRecording();
+    });
   }
 
   @override
@@ -60,6 +67,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         state == AppLifecycleState.hidden) {
       _preview.pause();
     }
+    if (state == AppLifecycleState.resumed) _collectRecording();
   }
 
   @override
@@ -275,6 +283,10 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
                     style: const TextStyle(fontSize: 11)),
               ),
         actions: [
+          TextButton(
+              onPressed: () => Clipboard.setData(ClipboardData(
+                  text: '${error.message}\n${error.details}')),
+              child: const Text('Copy')),
           TextButton(
               onPressed: () => Navigator.pop(context), child: const Text('OK')),
         ],
@@ -504,13 +516,77 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
             _settings.copyWith(musicPath: copy, musicName: file.name));
       });
 
-  void _openMusic() {
-    if (_settings.musicPath == null) {
-      _addMusic();
-      return;
+  void _openSound() => showSoundSheet(context, _settings,
+      onChange: _setSettings, onMusic: _addMusic);
+
+  // ---- Recording ----
+
+  void _openRecord() => showRecordSheet(context,
+      onScreen: _recordScreen, onCamera: _recordCamera);
+
+  Future<void> _recordScreen(bool microphone) async {
+    _preview.pause();
+    try {
+      if (!await ScreenRecorder.start(microphone: microphone)) return;
+      if (!mounted) return;
+      setState(() => _recording = true);
+      _say('Recording. Open any app and stop from the notification.');
+      // A failure to start shows up a moment later.
+      await Future<void>.delayed(const Duration(seconds: 1));
+      await _collectRecording();
+    } on PlatformException catch (error) {
+      _say(error.message ?? 'The screen cannot be recorded');
     }
-    showMusicSheet(context, _settings,
-        onChange: _setSettings, onReplace: _addMusic);
+  }
+
+  Future<void> _stopRecording() async {
+    await ScreenRecorder.stop();
+    await _collectRecording();
+  }
+
+  /// Puts a finished screen recording at the end of the timeline.
+  Future<void> _collectRecording() async {
+    // A recording waits while the editor is busy, and is taken later.
+    if (!ScreenRecorder.supported || !_ready || _stage != null) return;
+    final state = await ScreenRecorder.state();
+    if (!mounted) return;
+    setState(() => _recording = state.recording);
+    if (state.error != null) _say(state.error!);
+    final file = state.file;
+    if (file == null) return;
+    try {
+      await _addRecording(file, 'Screen');
+    } catch (error) {
+      await _showError(MediaException('The recording was not added', '$error'));
+    }
+  }
+
+  /// The camera app records picture and sound and hands the video back.
+  Future<void> _recordCamera() => _run('Adding camera video', () async {
+        final file = await ImagePicker().pickVideo(source: ImageSource.camera);
+        if (file != null) {
+          await _addRecording(await _kept(file.path), 'Camera');
+        }
+      });
+
+  Future<void> _addRecording(String path, String label) async {
+    final info = await probe(path);
+    if (info == null || !info.hasVideo) {
+      throw const MediaException('The recording could not be read');
+    }
+    final number = _media.where((m) => m.name.startsWith(label)).length + 1;
+    _append(Media(
+      path: path,
+      name: '$label $number',
+      seconds: info.seconds,
+      hasAudio: info.hasAudio,
+      width: info.width,
+      height: info.height,
+    ));
+    if (!mounted) return;
+    final i = _timeline.clips.length - 1;
+    setState(() => _selected = i);
+    await _preview.seek(_timeline.offsetOf(i));
   }
 
   // ---- Editing ----
@@ -760,8 +836,9 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
                   selected: selected,
                   onSelect: (i) => setState(() => _selected = i),
                   onTrim: _trimmed,
-                  onAudio: _openMusic,
+                  onAudio: _openSound,
                 ),
+                if (_recording) _recordingBar(),
                 _toolbar(selected),
               ]);
               // A very short window scrolls instead of overflowing.
@@ -775,6 +852,19 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
       ),
     );
   }
+
+  Widget _recordingBar() => Material(
+        color: const Color(0xFF5A1518),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(children: [
+            const Icon(Icons.fiber_manual_record, color: Colors.redAccent),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('Recording the screen')),
+            TextButton(onPressed: _stopRecording, child: const Text('Stop')),
+          ]),
+        ),
+      );
 
   Widget _topBar() => Padding(
         padding: const EdgeInsets.fromLTRB(4, 4, 12, 4),
@@ -1003,10 +1093,11 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
     if (i == null) {
       tools = [
         _Tool(Icons.add_box_outlined, 'Add video', _addVideo),
+        _Tool(Icons.fiber_manual_record, 'Record', _openRecord),
+        _Tool(Icons.graphic_eq, 'Music/noise', _openSound),
         _Tool(Icons.add_photo_alternate_outlined, 'Add photo', _addPicture),
         _Tool(Icons.audio_file_outlined, 'Add audio', _addSound),
         _Tool(Icons.video_library_outlined, 'Media', _openBin),
-        _Tool(Icons.music_note_outlined, 'Music', _openMusic),
         _Tool(
             Icons.aspect_ratio,
             'Canvas',
@@ -1015,8 +1106,6 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
                 _settings.vertical,
                 (vertical) =>
                     _setSettings(_settings.copyWith(vertical: vertical)))),
-        _Tool(Icons.auto_fix_high, 'Cleanup',
-            () => showCleanupSheet(context, _settings, _setSettings)),
         _Tool(Icons.hd_outlined, 'Preview',
             () => showPreviewSheet(context, _settings.proxy, _setProxy)),
       ];
@@ -1024,6 +1113,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
       final clip = _timeline.clips[i];
       final sound = clip.hasAudio && !clip.isStill;
       tools = [
+        _Tool(Icons.graphic_eq, 'Music/noise', _openSound),
         _Tool(Icons.content_cut, 'Split',
             () => _atPlayhead(i, _timeline.split)),
         if (!clip.isStill) _Tool(Icons.speed, 'Speed', () => _openSpeed(i)),

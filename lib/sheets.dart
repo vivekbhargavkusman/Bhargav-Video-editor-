@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import 'media.dart';
+import 'recorder.dart';
 import 'timeline.dart';
 import 'timeline_view.dart';
 
@@ -203,38 +204,6 @@ void showCanvasSheet(
   });
 }
 
-void showCleanupSheet(BuildContext context, Settings settings,
-    ValueChanged<Settings> onChange) {
-  var current = settings;
-  _sheet(context, 'Sound cleanup', (context, setSheet) {
-    void change(Settings next) {
-      setSheet(() => current = next);
-      onChange(next);
-    }
-
-    return Column(children: [
-      _note('Applied when the video is exported.'),
-      SwitchListTile(
-        title: const Text('Reduce noise'),
-        subtitle: const Text('Lowers hiss and hum in the clips'),
-        value: current.denoise,
-        onChanged: (v) => change(current.copyWith(denoise: v)),
-      ),
-      SwitchListTile(
-        title: const Text('Noise gate'),
-        subtitle: const Text('Quietens faint sound between words'),
-        value: current.noiseGate,
-        onChanged: (v) => change(current.copyWith(noiseGate: v)),
-      ),
-      SwitchListTile(
-        title: const Text('Normalize volume'),
-        subtitle: const Text('Brings speech to a standard loudness'),
-        value: current.normalize,
-        onChanged: (v) => change(current.copyWith(normalize: v)),
-      ),
-    ]);
-  });
-}
 
 void showPreviewSheet(
     BuildContext context, bool proxy, ValueChanged<bool> onChange) {
@@ -254,24 +223,33 @@ void showPreviewSheet(
   );
 }
 
-void showMusicSheet(
-  BuildContext context,
-  Settings settings, {
-  required ValueChanged<Settings> onChange,
-  required VoidCallback onReplace,
-}) {
+/// Background music and noise removal for the whole video, in one place.
+void showSoundSheet(BuildContext context, Settings settings,
+    {required ValueChanged<Settings> onChange, required VoidCallback onMusic}) {
   var current = settings;
-  _sheet(context, 'Music', (context, setSheet) {
+  _sheet(context, 'Music & noise', (context, setSheet) {
     void change(Settings next) {
       setSheet(() => current = next);
       onChange(next);
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(current.musicName, maxLines: 1, overflow: TextOverflow.ellipsis),
-        const SizedBox(height: 8),
+    final music = current.musicPath;
+    return Column(children: [
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.music_note),
+        title: Text(
+            music == null ? 'Add background music' : current.musicName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis),
+        subtitle: const Text('Plays under the whole video and voice'),
+        trailing: Icon(music == null ? Icons.add : Icons.swap_horiz),
+        onTap: () {
+          Navigator.pop(context);
+          onMusic();
+        },
+      ),
+      if (music != null) ...[
         Text('Music volume ${(current.musicVolume * 100).round()}%'),
         Slider(
           value: current.musicVolume.clamp(0.0, 1.0),
@@ -286,29 +264,74 @@ void showMusicSheet(
           value: current.duck,
           onChanged: (v) => change(current.copyWith(duck: v)),
         ),
-        _note('The music is heard in the exported video, not in the preview.'),
-        Row(children: [
-          TextButton.icon(
-            onPressed: () {
-              Navigator.pop(context);
-              onReplace();
-            },
-            icon: const Icon(Icons.swap_horiz),
-            label: const Text('Replace'),
-          ),
-          TextButton.icon(
-            onPressed: () {
-              Navigator.pop(context);
-              onChange(current.copyWith(removeMusic: true));
-            },
-            icon: const Icon(Icons.delete_outline),
-            label: const Text('Remove'),
-          ),
-          const Spacer(),
-          _done(context),
-        ]),
+        TextButton.icon(
+          onPressed: () => change(current.copyWith(removeMusic: true)),
+          icon: const Icon(Icons.delete_outline),
+          label: const Text('Remove music'),
+        ),
       ],
-    );
+      const Divider(),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Reduce noise'),
+        subtitle: const Text('Lowers hiss and hum'),
+        value: current.denoise,
+        onChanged: (v) => change(current.copyWith(denoise: v)),
+      ),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Noise gate'),
+        subtitle: const Text('Quietens faint sound between words'),
+        value: current.noiseGate,
+        onChanged: (v) => change(current.copyWith(noiseGate: v)),
+      ),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Normalize volume'),
+        subtitle: const Text('Brings speech to a standard loudness'),
+        value: current.normalize,
+        onChanged: (v) => change(current.copyWith(normalize: v)),
+      ),
+      _note('Heard in the exported video, not in the preview.'),
+    ]);
+  });
+}
+
+/// Screen recording for tutorials, or a video from the camera.
+void showRecordSheet(BuildContext context,
+    {required ValueChanged<bool> onScreen, required VoidCallback onCamera}) {
+  var microphone = true;
+  _sheet(context, 'Record', (context, setSheet) {
+    if (!ScreenRecorder.supported) {
+      return const Text('Recording works on Android for now.');
+    }
+    return Column(children: [
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Record my voice with the screen'),
+        value: microphone,
+        onChanged: (v) => setSheet(() => microphone = v),
+      ),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.screen_share_outlined),
+        title: const Text('Record screen'),
+        subtitle: const Text('Stop from the notification or the app'),
+        onTap: () {
+          Navigator.pop(context);
+          onScreen(microphone);
+        },
+      ),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.videocam_outlined),
+        title: const Text('Camera video with mic'),
+        onTap: () {
+          Navigator.pop(context);
+          onCamera();
+        },
+      ),
+    ]);
   });
 }
 

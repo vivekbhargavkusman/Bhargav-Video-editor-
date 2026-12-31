@@ -267,6 +267,16 @@ class Proxies {
   }
 }
 
+/// Runs one part of the export; a failure says which part it was.
+Future<void> _step(String part, List<String> args,
+    {void Function(double seconds)? onTime}) async {
+  try {
+    await runFFmpeg(args, onTime: onTime);
+  } on MediaException catch (error) {
+    throw MediaException('$part: ${error.message}', error.details);
+  }
+}
+
 /// Renders the timeline into one MP4 in the app's cache folder.
 Future<({File video, double seconds})> renderVideo(
     List<Clip> clips, Settings settings, Report report) async {
@@ -284,7 +294,8 @@ Future<({File video, double seconds})> renderVideo(
     report(i / steps, stage);
     final count = Engine.frameCount(clips[i]);
     final part = 'part$i.mov';
-    await runFFmpeg(
+    await _step(
+      'Clip ${i + 1} (${clips[i].name})',
       Engine.segmentArgs(
         clips[i],
         input: clips[i].path,
@@ -307,7 +318,8 @@ Future<({File video, double seconds})> renderVideo(
   await list.writeAsString([for (final part in parts) "file '$part'\n"].join());
   final video = File('${folder.path}/video.mp4');
   final seconds = frames / 30;
-  await runFFmpeg(
+  await _step(
+    'Joining and mixing',
     Engine.finishArgs(
       total: seconds,
       list: list.path,
