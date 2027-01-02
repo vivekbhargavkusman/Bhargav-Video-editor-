@@ -8,6 +8,17 @@ import 'package:flutter_test/flutter_test.dart';
 const clip =
     Clip(path: 'a.mp4', name: 'a.mp4', start: 0, end: 10, hasAudio: true);
 
+/// An arrow over seconds 4 to 6 of the source.
+const arrow = Mark(
+  kind: MarkKind.arrow,
+  x1: 0.1,
+  y1: 0.1,
+  x2: 0.5,
+  y2: 0.5,
+  startTicks: 4 * ticksPerSecond,
+  endTicks: 6 * ticksPerSecond,
+);
+
 void main() {
   test('split, undo, redo', () {
     final t = Timeline()..add(clip);
@@ -189,6 +200,101 @@ void main() {
         '"start": 2, "end": 6, "hasAudio": true}]}');
     expect(saved.media.single.path, 'a.mp4');
     expect(saved.media.single.seconds, 6);
+  });
+
+  test('a mark stays on its moment after a split and a speed change', () {
+    final t = Timeline()..add(clip.copyWith(marks: [arrow]));
+    final frames =
+        (int i) => t.clips[i].marks.single.framesOn(t.clips[i]);
+    expect(frames(0), (first: 120, end: 180));
+    expect(t.split(5), isTrue);
+    expect(frames(0), (first: 120, end: 150));
+    expect(frames(1), (first: 0, end: 30));
+    // At 2x the same second of the source is half a second on screen.
+    t.update(1, t.clips[1].copyWith(speed: 2));
+    expect(frames(1), (first: 0, end: 15));
+  });
+
+  test('a mark that is trimmed away is not drawn, and comes back', () {
+    final cut = clip.copyWith(start: 7, marks: [arrow]);
+    expect(markGroups(cut), isEmpty);
+    expect(markGroups(cut.copyWith(start: 0)), hasLength(1));
+  });
+
+  test('a freeze frame keeps the marks that were on the picture', () {
+    final later = arrow.timed(8 * ticksPerSecond, null);
+    final t = Timeline()..add(clip.copyWith(marks: [arrow, later]));
+    expect(t.freeze(5), isTrue);
+    final frozen = t.clips[1];
+    expect(frozen.marks, hasLength(1));
+    expect(frozen.marks.single.framesOn(frozen), (first: 0, end: 60));
+    t.undo();
+    expect(t.clips.single.marks, hasLength(2));
+  });
+
+  test('marks are saved, and only then is the project version 3', () {
+    expect(jsonDecode(encodeProject([clip], const Settings()))['version'], 2);
+    const label = Mark(
+      kind: MarkKind.label,
+      x1: 0.5,
+      y1: 0.8,
+      x2: 0.5,
+      y2: 0.8,
+      aspect: 16 / 9,
+      color: 0xFFFF3B30,
+      size: 1.5,
+      text: 'नमस्ते',
+      endTicks: ticksPerSecond,
+    );
+    final text =
+        encodeProject([clip.copyWith(marks: [label])], const Settings());
+    expect(jsonDecode(text)['version'], 3);
+    final saved = decodeProject(text).clips.single;
+    expect(saved.marks.single.toJson(), label.toJson());
+  });
+
+  test('a mark keeps its spot on the picture when the canvas changes', () {
+    // A 16:9 picture in a 9:16 frame is a band across the middle.
+    final area = pictureArea(16 / 9, 9 / 16);
+    expect(area.left, 0);
+    expect(area.width, 1);
+    expect(area.height, closeTo(81 / 256, 1e-9));
+    expect(area.top, closeTo((1 - 81 / 256) / 2, 1e-9));
+    expect(pictureArea(0, 16 / 9).width, 1);
+  });
+
+  test('a blurred area is grown to even numbers inside the video', () {
+    const blur = Mark(
+      kind: MarkKind.blur,
+      x1: 0.1001,
+      y1: -0.5,
+      x2: 0.5,
+      y2: 0.25,
+      aspect: 16 / 9,
+    );
+    expect(blurArea(blur, 1280, 720), (x: 128, y: 0, width: 512, height: 180));
+    expect(blurArea(blur.copyWith(x1: 1.2, x2: 1.4), 1280, 720), isNull);
+  });
+
+  test('spotlights lie underneath; marks with one time share a layer', () {
+    const box = Mark(kind: MarkKind.box, x1: 0, y1: 0, x2: 1, y2: 1);
+    const light = Mark(kind: MarkKind.spotlight, x1: 0, y1: 0, x2: 1, y2: 1);
+    const blur = Mark(kind: MarkKind.blur, x1: 0, y1: 0, x2: 1, y2: 1);
+    final later = box.timed(5 * ticksPerSecond, null);
+    final groups =
+        markGroups(clip.copyWith(marks: [box, blur, light, later]));
+    expect(groups.map((g) => g.marks.map((m) => m.kind)), [
+      [MarkKind.spotlight, MarkKind.box],
+      [MarkKind.box],
+    ]);
+    expect((groups.last.first, groups.last.end), (150, 300));
+  });
+
+  test('step numbers go on from the highest one', () {
+    const two =
+        Mark(kind: MarkKind.step, x1: 0, y1: 0, x2: 0, y2: 0, text: '2');
+    expect(nextStep([]), 1);
+    expect(nextStep([clip.copyWith(marks: [two])]), 3);
   });
 
   test('time is shown as minutes, seconds and tenths', () {

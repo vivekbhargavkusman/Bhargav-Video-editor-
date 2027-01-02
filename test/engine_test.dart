@@ -27,6 +27,50 @@ void main() {
     expect(args.join(' '), contains('afftdn'));
   });
 
+  test('Dart counts the frames of a clip like the engine', () {
+    for (final speed in [0.25, 0.75, 1.0, 1.5, 4.0]) {
+      final piece = clip.copyWith(end: 5.0167, speed: speed);
+      expect(piece.frames, Engine.frameCount(piece));
+    }
+  });
+
+  test('marks go into the clip command', () {
+    final args = Engine.segmentArgs(
+      clip,
+      input: 'a.mp4',
+      output: 'part0.mov',
+      width: 1280,
+      height: 720,
+      denoise: false,
+      marks: [
+        (
+          picture: 'mark.png',
+          first: 0,
+          last: 29,
+          x: 0,
+          y: 0,
+          width: 0,
+          height: 0,
+          blur: 0.0,
+        ),
+        (
+          picture: null,
+          first: 30,
+          last: 59,
+          x: 10,
+          y: 20,
+          width: 100,
+          height: 50,
+          blur: 20.0,
+        ),
+      ],
+    );
+    expect(args, contains('mark.png'));
+    final graph = args[args.indexOf('-filter_complex') + 1];
+    expect(graph, contains("enable='between(n,0,29)'"));
+    expect(graph, contains('crop=100:50:10:20,gblur=sigma=20.00'));
+  });
+
   test('the saved copy does not ask for faststart', () {
     // Faststart reads the output again, which Android storage cannot do.
     expect(Engine.copyArgs('video.mp4', 'saf:1.mp4'),
