@@ -32,6 +32,21 @@ struct BveRender {
   int32_t gate;  // silence faint sound between words
 };
 
+// A mark on the picture of one clip, shown from frame `first` to frame `last`
+// of that clip (30 a second, both included). It is either a transparent PNG of
+// the output picture size that is laid over the clip, or, when `picture` is
+// null, an area of the clip that is blurred.
+struct BveMark {
+  const char* picture;
+  double blur;  // Gaussian sigma of the blur, in output pixels
+  int32_t first;
+  int32_t last;
+  int32_t x;  // the blurred area in output pixels, all even numbers
+  int32_t y;
+  int32_t width;
+  int32_t height;
+};
+
 // What happens to the joined video.
 struct BveMix {
   double total;         // length of the whole video
@@ -45,8 +60,8 @@ struct BveMix {
 // Argument lists are returned as NUL terminated strings stored back to back.
 // These functions return the number of bytes needed, or a negative error code
 // (-1 clip, -2 picture size, -3 mix, -4 file name, -5 value out of range,
-// -6 internal). The bytes are written only if `cap` is large enough, so call
-// once with cap = 0 to get the size.
+// -6 internal, -7 mark). The bytes are written only if `cap` is large enough,
+// so call once with cap = 0 to get the size.
 
 // Number of 30 fps frames a clip becomes, or -1.
 BVE_API int64_t bve_frame_count(const BveClip* clip);
@@ -55,6 +70,14 @@ BVE_API int64_t bve_frame_count(const BveClip* clip);
 BVE_API int32_t bve_segment_args(const BveClip* clip, const BveRender* render,
                                  const char* input, const char* output,
                                  char* out, int32_t cap);
+
+// Like bve_segment_args, with marks on the picture. Blurred areas are applied
+// first, then the pictures are laid on top in the order given.
+BVE_API int32_t bve_marked_segment_args(const BveClip* clip,
+                                        const BveRender* render,
+                                        const BveMark* marks, int32_t count,
+                                        const char* input, const char* output,
+                                        char* out, int32_t cap);
 
 // Joins the rendered clips named in `list` and applies music and loudness.
 // `music` is only read when mix->has_music is set.

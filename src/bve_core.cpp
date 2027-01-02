@@ -7,6 +7,7 @@
 #include <format>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,7 @@ enum class Error : int32_t {
   path = -4,
   range = -5,
   internal = -6,
+  mark = -7,
 };
 
 using Args = std::vector<std::string>;
@@ -29,6 +31,7 @@ constexpr int kFps = 30;
 constexpr int kSampleRate = 48000;
 constexpr int kSamplesPerFrame = kSampleRate / kFps;
 constexpr double kMaxSeconds = 24 * 60 * 60;
+constexpr int32_t kMaxMarks = 200;  // on one clip
 
 // Raw non-silent blips shorter than this are treated as part of the silence.
 constexpr double kMinSound = 0.05;
@@ -68,6 +71,16 @@ bool valid(const BveRender& r) {
   return side(r.width) && side(r.height);
 }
 
+bool valid(const BveMark& m, const BveRender& r) {
+  if (m.first < 0 || m.last < m.first) return false;
+  if (m.picture != nullptr) return *m.picture != '\0';
+  const bool even =
+      m.x % 2 == 0 && m.y % 2 == 0 && m.width % 2 == 0 && m.height % 2 == 0;
+  return even && in_range(m.blur, 0.5, 200) && m.x >= 0 && m.y >= 0 &&
+         m.width >= 2 && m.height >= 2 && m.x <= r.width - m.width &&
+         m.y <= r.height - m.height;
+}
+
 int64_t frames(const BveClip& c) {
   return std::max<int64_t>(1, std::llround(c.length / c.speed * kFps));
 }
@@ -104,16 +117,56 @@ std::string video_graph(const BveClip& c, const BveRender& r, int64_t count) {
   if (c.no_picture) {
     return std::format(
         "color=c=black:s={}x{}:r=30,trim=end_frame={},setsar=1,"
-        "format=yuv420p[v];",
+        "format=yuv420p",
         r.width, r.height, count);
   }
   if (c.still >= 0) {
     return std::format(
-        "[0:v:0]{},trim=end_frame=1,{},tpad=stop_mode=clone:stop={}[v];", kSteady,
+        "[0:v:0]{},trim=end_frame=1,{},tpad=stop_mode=clone:stop={}", kSteady,
         fit_filters(r), count - 1);
   }
-  return std::format("[0:v:0]setpts=PTS/{:.6f},{},trim=end_frame={},{}[v];",
+  return std::format("[0:v:0]setpts=PTS/{:.6f},{},trim=end_frame={},{}",
                      c.speed, kSteady, count, fit_filters(r));
+}
+
+// Ends the picture chain in the label [v], with the marks on the way. The PNG
+// files are inputs 1, 2, ... in the order of `marks`.
+std::string mark_graph(const std::string& chain,
+                       std::span<const BveMark> marks) {
+  if (marks.empty()) return chain + "[v];";
+  std::string graph = chain + "[m0];";
+  size_t done = 0;  // marks added so far; [m<done>] holds the picture
+  const auto next = [&] {
+    ++done;
+    return done == marks.size() ? std::string("v") : std::format("m{}", done);
+  };
+  // Blurred areas first, so that arrows and text stay sharp. The blur itself
+  // is switched on and off; putting an unchanged piece back changes nothing.
+  for (const BveMark& m : marks) {
+    if (m.picture != nullptr) continue;
+    const size_t at = done;
+    const std::string to = next();
+    graph += std::format(
+        "[m{0}]split[a{0}][b{0}];"
+        "[b{0}]crop={1}:{2}:{3}:{4},"
+        "gblur=sigma={5:.2f}:steps=3:enable='between(n,{6},{7})'[c{0}];"
+        "[a{0}][c{0}]overlay={3}:{4}[{8}];",
+        at, m.width, m.height, m.x, m.y, m.blur, m.first, m.last, to);
+  }
+  int input = 0;
+  for (const BveMark& m : marks) {
+    if (m.picture == nullptr) continue;
+    ++input;
+    const size_t at = done;
+    const std::string to = next();
+    graph += std::format(
+        "[{0}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p"
+        "[p{0}];"
+        "[m{1}][p{0}]overlay=0:0:format=yuv420:enable='between(n,{2},{3})'"
+        "[{4}];",
+        input, at, m.first, m.last, to);
+  }
+  return graph;
 }
 
 std::string audio_graph(const BveClip& c, const BveRender& r, int64_t count) {
@@ -141,9 +194,13 @@ std::string audio_graph(const BveClip& c, const BveRender& r, int64_t count) {
 }
 
 Result segment_args(const BveClip& c, const BveRender& r,
-                    std::string_view input, std::string_view output) {
+                    std::span<const BveMark> marks, std::string_view input,
+                    std::string_view output) {
   if (!valid(c)) return std::unexpected(Error::clip);
   if (!valid(r)) return std::unexpected(Error::render);
+  for (const BveMark& m : marks) {
+    if (!valid(m, r)) return std::unexpected(Error::mark);
+  }
   const int64_t count = frames(c);
   const double seek = c.still >= 0 ? c.still : c.start;
   Args args{"-y",
@@ -152,26 +209,34 @@ Result segment_args(const BveClip& c, const BveRender& r,
               "-ss",
               seconds_text(seek),
               "-i",
-              std::string(input),
-              "-filter_complex",
-              video_graph(c, r, count) + audio_graph(c, r, count),
-              "-map",
-              "[v]",
-              "-map",
-              "[a]",
-              "-c:v",
-              "libx264",
-              "-preset",
-              "veryfast",
-              "-crf",
-              "23",
-              "-c:a",
-              "pcm_s16le",  // lossless until the final step, no gaps at joins
-              "-ar",
-              "48000",
-              std::string(output)};
+              std::string(input)};
   // A sound file can be cut exactly where wanted.
   if (c.no_picture) std::erase(args, "-noaccurate_seek");
+  for (const BveMark& m : marks) {
+    if (m.picture == nullptr) continue;
+    // pattern_type none: a "%" in a folder name is not a number pattern.
+    args.insert(args.end(), {"-f", "image2", "-pattern_type", "none", "-i",
+                             std::string(m.picture)});
+  }
+  args.insert(
+      args.end(),
+      {"-filter_complex",
+       mark_graph(video_graph(c, r, count), marks) + audio_graph(c, r, count),
+       "-map",
+       "[v]",
+       "-map",
+       "[a]",
+       "-c:v",
+       "libx264",
+       "-preset",
+       "veryfast",
+       "-crf",
+       "23",
+       "-c:a",
+       "pcm_s16le",  // lossless until the final step, no gaps at joins
+       "-ar",
+       "48000",
+       std::string(output)});
   return args;
 }
 
@@ -454,11 +519,24 @@ BVE_API int64_t bve_frame_count(const BveClip* clip) {
 BVE_API int32_t bve_segment_args(const BveClip* clip, const BveRender* render,
                                  const char* input, const char* output,
                                  char* out, int32_t cap) {
+  return bve_marked_segment_args(clip, render, nullptr, 0, input, output, out,
+                                 cap);
+}
+
+BVE_API int32_t bve_marked_segment_args(const BveClip* clip,
+                                        const BveRender* render,
+                                        const BveMark* marks, int32_t count,
+                                        const char* input, const char* output,
+                                        char* out, int32_t cap) {
   return guarded([&] {
     if (clip == nullptr) return code(Error::clip);
     if (render == nullptr) return code(Error::render);
     if (!present(input) || !present(output)) return code(Error::path);
-    return pack(segment_args(*clip, *render, input, output), out, cap);
+    if (count < 0 || count > kMaxMarks || (count > 0 && marks == nullptr)) {
+      return code(Error::mark);
+    }
+    const std::span<const BveMark> list(marks, static_cast<size_t>(count));
+    return pack(segment_args(*clip, *render, list, input, output), out, cap);
   });
 }
 
