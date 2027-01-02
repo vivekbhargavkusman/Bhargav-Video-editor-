@@ -390,6 +390,7 @@ class _TimelineViewState extends State<TimelineView> {
             ),
           ),
         ),
+        for (final mark in clip.marks) _markLine(clip, mark),
         if (clip.isStill)
           Positioned(
               right: 4,
@@ -420,6 +421,20 @@ class _TimelineViewState extends State<TimelineView> {
           child: ColoredBox(color: Colors.black),
         ),
       ]),
+    );
+  }
+
+  /// A thin line under the pictures over the time a mark shows.
+  Widget _markLine(Clip clip, Mark mark) {
+    final (:first, :end) = mark.framesOn(clip);
+    return Positioned(
+      left: first * _scale / 30,
+      width: math.max(0, end - first) * _scale / 30,
+      bottom: _soundHeight,
+      height: 3,
+      child: ColoredBox(
+          color:
+              mark.kind == MarkKind.blur ? Colors.white : Color(mark.color)),
     );
   }
 

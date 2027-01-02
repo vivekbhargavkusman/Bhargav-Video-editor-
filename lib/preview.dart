@@ -33,6 +33,12 @@ class Preview extends ChangeNotifier {
   bool _dirty = false;
   bool _disposed = false;
 
+  /// Width / height of the video of [source], or null until the player has it.
+  double? aspectOf(String source) =>
+      _loaded == source || _loaded == proxies.playable(source)
+          ? video?.value.aspectRatio
+          : null;
+
   /// The clip on screen, or null while a trim handle shows another picture.
   Clip? get current {
     if (_peek != null) return null;

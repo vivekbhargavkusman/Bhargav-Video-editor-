@@ -1,13 +1,18 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'marks.dart';
+
+export 'marks.dart';
+
 /// Timeline time is kept in whole ticks, [ticksPerSecond] to the second, so
 /// that adding clips never drifts. One frame at 24, 25, 30, 50, 60 or
 /// 30000/1001 fps and one sample at 44.1, 48 or 96 kHz are whole ticks.
 const ticksPerSecond = 705600000;
 
 /// Raised when a saved project can no longer be read by older versions.
-const projectVersion = 2;
+/// Version 3 added marks; a project without them is still saved as 2.
+const projectVersion = 3;
 
 int toTicks(double seconds) => (seconds * ticksPerSecond).round();
 double toSeconds(int ticks) => ticks / ticksPerSecond;
@@ -32,6 +37,7 @@ class Clip {
     double fadeOut = 0,
     double? still,
     this.kind = ClipKind.video,
+    this.marks = const [],
   })  : startTicks = (start * ticksPerSecond + 0.5) ~/ 1,
         endTicks = (end * ticksPerSecond + 0.5) ~/ 1,
         sourceTicks = ((sourceLength ?? end) * ticksPerSecond + 0.5) ~/ 1,
@@ -59,6 +65,10 @@ class Clip {
   /// Source time of the picture held by a freeze frame; null for video.
   final int? stillTicks;
 
+  /// Arrows, labels, blurred areas and so on, drawn on this clip. Their times
+  /// are in the same time as [start] and [end].
+  final List<Mark> marks;
+
   // In seconds, for the preview, the screens and the engine.
   double get start => toSeconds(startTicks);
   double get end => toSeconds(endTicks);
@@ -80,6 +90,18 @@ class Clip {
   double sourceAt(double local) =>
       still ?? (start + local * speed).clamp(start, end);
 
+  /// Frames the clip has in the exported video, 30 a second. The engine counts
+  /// them in the same way.
+  int get frames => math.max(1, (length / speed * 30).round());
+
+  /// The frame shown [local] seconds after the clip starts on the timeline.
+  int frameAt(double local) =>
+      (local * 30 + 0.001).floor().clamp(0, frames - 1);
+
+  /// Time of frame [n] in ticks, as marks keep it.
+  int frameTicks(int n) =>
+      startTicks + (n * speed * (ticksPerSecond ~/ 30)).round();
+
   Clip copyWith({
     String? path,
     double? start,
@@ -88,6 +110,7 @@ class Clip {
     double? volume,
     double? fadeIn,
     double? fadeOut,
+    List<Mark>? marks,
   }) =>
       Clip(
         path: path ?? this.path,
@@ -102,6 +125,7 @@ class Clip {
         fadeOut: fadeOut ?? this.fadeOut,
         still: still,
         kind: kind,
+        marks: marks ?? this.marks,
       );
 
   /// This clip with one edge dragged by [delta] timeline seconds.
@@ -135,6 +159,7 @@ class Clip {
         'fadeOutTicks': fadeOutTicks,
         if (kind != ClipKind.video) 'kind': kind.name,
         if (stillTicks != null) 'stillTicks': stillTicks,
+        if (marks.isNotEmpty) 'marks': [for (final m in marks) m.toJson()],
       };
 
   /// Reads a saved clip. [rate] is the ticks per second of the file. Projects
@@ -162,6 +187,10 @@ class Clip {
       fadeOut: time('fadeOut') ?? 0,
       still: time('still'),
       kind: ClipKind.values.byName(json['kind'] as String? ?? 'video'),
+      marks: [
+        for (final mark in json['marks'] as List? ?? const [])
+          Mark.fromJson(mark as Map<String, dynamic>, rate),
+      ],
     );
   }
 }
@@ -385,6 +414,7 @@ class Timeline {
     final cutTick = clip.startTicks + (local * clip.speed).round();
     final lastPicture =
         math.max(clip.startTicks, clip.endTicks - ticksPerSecond ~/ 30);
+    final shown = clip.frameAt(toSeconds(local));
     final frozen = Clip(
       path: clip.path,
       name: clip.name,
@@ -394,6 +424,11 @@ class Timeline {
       hasAudio: false,
       still: toSeconds(math.min(cutTick, lastPicture)),
       kind: clip.kind,
+      // What marks that picture stays on it for as long as it is held.
+      marks: [
+        for (final mark in clip.marks)
+          if (mark.shows(clip, shown)) mark.timed(null, null),
+      ],
     );
     final next = [..._clips];
     if (local < _minTicks) {
@@ -556,7 +591,7 @@ String encodeProject(List<Clip> clips, Settings settings,
         [List<Media> media = const []]) =>
     jsonEncode({
       ...settings.toJson(),
-      'version': projectVersion,
+      'version': clips.any((c) => c.marks.isNotEmpty) ? projectVersion : 2,
       'ticksPerSecond': ticksPerSecond,
       'clips': [for (final clip in clips) clip.toJson()],
       'media': [for (final item in media) item.toJson()],

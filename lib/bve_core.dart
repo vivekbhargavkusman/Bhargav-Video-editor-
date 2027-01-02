@@ -40,6 +40,24 @@ final class _Render extends Struct {
   external int gate;
 }
 
+final class _Mark extends Struct {
+  external Pointer<Utf8> picture;
+  @Double()
+  external double blur;
+  @Int32()
+  external int first;
+  @Int32()
+  external int last;
+  @Int32()
+  external int x;
+  @Int32()
+  external int y;
+  @Int32()
+  external int width;
+  @Int32()
+  external int height;
+}
+
 final class _Mix extends Struct {
   @Double()
   external double total;
@@ -59,10 +77,18 @@ final class _Mix extends Struct {
 external int _frameCount(Pointer<_Clip> clip);
 
 @Native<
-    Int32 Function(Pointer<_Clip>, Pointer<_Render>, Pointer<Utf8>,
-        Pointer<Utf8>, Pointer<Uint8>, Int32)>(symbol: 'bve_segment_args')
-external int _segmentArgs(Pointer<_Clip> clip, Pointer<_Render> render,
-    Pointer<Utf8> input, Pointer<Utf8> output, Pointer<Uint8> out, int cap);
+    Int32 Function(Pointer<_Clip>, Pointer<_Render>, Pointer<_Mark>, Int32,
+        Pointer<Utf8>, Pointer<Utf8>, Pointer<Uint8>, Int32)>(
+    symbol: 'bve_marked_segment_args')
+external int _segmentArgs(
+    Pointer<_Clip> clip,
+    Pointer<_Render> render,
+    Pointer<_Mark> marks,
+    int count,
+    Pointer<Utf8> input,
+    Pointer<Utf8> output,
+    Pointer<Uint8> out,
+    int cap);
 
 @Native<
     Int32 Function(Pointer<_Mix>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
@@ -97,6 +123,20 @@ external int _copyArgs(
         Pointer<Uint8>, Int32)>(symbol: 'bve_thumbnail_args')
 external int _thumbnailArgs(Pointer<Utf8> input, double time, int height,
     Pointer<Utf8> output, Pointer<Uint8> out, int cap);
+
+/// A mark of one clip as the engine takes it: a PNG file of the output size to
+/// lay over the picture, or, without a file, an area to blur. It shows from
+/// frame [first] to frame [last] of the clip, both included.
+typedef ExportMark = ({
+  String? picture,
+  int first,
+  int last,
+  int x,
+  int y,
+  int width,
+  int height,
+  double blur,
+});
 
 /// The engine refused a value it was given.
 class EngineException implements Exception {
@@ -145,6 +185,7 @@ abstract final class Engine {
     required int height,
     required bool denoise,
     bool gate = false,
+    List<ExportMark> marks = const [],
   }) {
     return using((arena) {
       final render = arena<_Render>();
@@ -154,10 +195,25 @@ abstract final class Engine {
         ..denoise = denoise ? 1 : 0
         ..gate = gate ? 1 : 0;
       final native = _nativeClip(arena, clip);
+      final Pointer<_Mark> list =
+          marks.isEmpty ? nullptr : arena<_Mark>(marks.length);
+      for (final (i, mark) in marks.indexed) {
+        list[i]
+          ..picture = mark.picture?.toNativeUtf8(allocator: arena) ?? nullptr
+          ..blur = mark.blur
+          ..first = mark.first
+          ..last = mark.last
+          ..x = mark.x
+          ..y = mark.y
+          ..width = mark.width
+          ..height = mark.height;
+      }
       final from = input.toNativeUtf8(allocator: arena);
       final to = output.toNativeUtf8(allocator: arena);
-      return _arguments(arena,
-          (out, cap) => _segmentArgs(native, render, from, to, out, cap));
+      return _arguments(
+          arena,
+          (out, cap) => _segmentArgs(
+              native, render, list, marks.length, from, to, out, cap));
     });
   }
 

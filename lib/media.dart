@@ -15,6 +15,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'bve_core.dart';
+import 'mark_view.dart';
 import 'timeline.dart';
 
 /// Called with a value from 0 to 1 and what is being done.
@@ -277,6 +278,56 @@ Future<void> _step(String part, List<String> args,
   }
 }
 
+/// The marks of [clip] as the engine takes them, for a video of [width] x
+/// [height]: blurred areas, and pictures of the other marks written to
+/// [folder] with names starting with [name].
+Future<List<ExportMark>> _drawMarks(
+    Clip clip, int width, int height, String folder, String name) async {
+  final marks = <ExportMark>[];
+  for (final mark in clip.marks) {
+    if (mark.kind != MarkKind.blur) continue;
+    final (:first, :end) = mark.framesOn(clip);
+    final area = blurArea(mark, width, height);
+    if (first >= end || area == null) continue;
+    marks.add((
+      picture: null,
+      first: first,
+      last: end - 1,
+      x: area.x,
+      y: area.y,
+      width: area.width,
+      height: area.height,
+      blur: blurSigma(mark, width, height),
+    ));
+  }
+  final size = ui.Size(width.toDouble(), height.toDouble());
+  for (final (n, group) in markGroups(clip).indexed) {
+    final recorder = ui.PictureRecorder();
+    paintMarks(ui.Canvas(recorder), size, group.marks);
+    final picture = recorder.endRecording();
+    final image = await picture.toImage(width, height);
+    picture.dispose();
+    final png = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    if (png == null) throw const MediaException('A mark could not be drawn');
+    final file = '$folder/$name-$n.png';
+    await File(file).writeAsBytes(
+        png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes),
+        flush: true);
+    marks.add((
+      picture: file,
+      first: group.first,
+      last: group.end - 1,
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      blur: 0.0,
+    ));
+  }
+  return marks;
+}
+
 /// Renders the timeline into one MP4 in the app's cache folder.
 Future<({File video, double seconds})> renderVideo(
     List<Clip> clips, Settings settings, Report report) async {
@@ -294,6 +345,8 @@ Future<({File video, double seconds})> renderVideo(
     report(i / steps, stage);
     final count = Engine.frameCount(clips[i]);
     final part = 'part$i.mov';
+    final marks = await _drawMarks(
+        clips[i], size.width, size.height, folder.path, 'mark$i');
     await _step(
       'Clip ${i + 1} (${clips[i].name})',
       Engine.segmentArgs(
@@ -304,6 +357,7 @@ Future<({File video, double seconds})> renderVideo(
         height: size.height,
         denoise: settings.denoise,
         gate: settings.noiseGate,
+        marks: marks,
       ),
       onTime: (t) =>
           report((i + (t * 30 / count).clamp(0.0, 1.0)) / steps, stage),

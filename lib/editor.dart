@@ -1,6 +1,7 @@
 // The editor screen: top bar, picture, playback row, timeline and tools.
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
+import 'mark_view.dart';
 import 'media.dart';
 import 'preview.dart';
 import 'project_store.dart';
@@ -31,6 +33,8 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   late final _preview = Preview(_timeline, _proxies);
   Settings _settings = const Settings();
   int? _selected;
+  int? _marking; // the clip whose mark tools are open
+  int? _mark; // the picked mark of that clip
 
   // The long job in progress, shown on top of the editor.
   String? _stage;
@@ -609,6 +613,10 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
       if (selected != null && selected >= count) {
         _selected = count == 0 ? null : count - 1;
       }
+      final i = _selected;
+      if (i != null && (_mark ?? 0) >= _timeline.clips[i].marks.length) {
+        _mark = null;
+      }
     });
     _save();
     _preview.seek(_preview.position);
@@ -742,6 +750,217 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         _say('Removed ${removed.toStringAsFixed(1)} s of silence');
       }, canStop: true);
 
+  // ---- Marks: arrows, text, step numbers, blur and so on ----
+
+  static const _markKinds = [
+    (MarkKind.arrow, Icons.north_east, 'Arrow'),
+    (MarkKind.box, Icons.crop_square, 'Box'),
+    (MarkKind.label, Icons.title, 'Text'),
+    (MarkKind.step, Icons.looks_one_outlined, 'Step'),
+    (MarkKind.blur, Icons.blur_on, 'Blur'),
+    (MarkKind.circle, Icons.circle_outlined, 'Circle'),
+    (MarkKind.highlight, Icons.border_color, 'Highlight'),
+    (MarkKind.spotlight, Icons.flare, 'Spotlight'),
+    (MarkKind.callout, Icons.chat_bubble_outline, 'Callout'),
+  ];
+
+  /// Opens the mark tools on clip [i], with the playhead on it.
+  Future<void> _annotate(int i) async {
+    await _preview.pause();
+    if (!mounted) return;
+    setState(() {
+      _selected = i;
+      _marking = i;
+      _mark = null;
+    });
+    if (_timeline.indexAt(_preview.position) != i) {
+      await _preview.seek(_timeline.offsetOf(i));
+    }
+  }
+
+  void _annotateHere() {
+    if (_timeline.clips.isEmpty) {
+      _say('Add a video first');
+      return;
+    }
+    _annotate(_timeline.indexAt(_preview.position));
+  }
+
+  /// One step back out of the mark tools.
+  void _leaveMarks() => setState(() {
+        if (_mark != null) {
+          _mark = null;
+        } else {
+          _marking = null;
+        }
+      });
+
+  /// Width / height of the picture of [clip] on screen, 0 when it fills the
+  /// frame, or null when it is not there yet.
+  Future<double?> _pictureAspect(Clip clip) async {
+    if (clip.isSound) return 0.0;
+    if (!clip.isPicture) return _preview.aspectOf(clip.path);
+    try {
+      final data = await ui.ImmutableBuffer.fromFilePath(clip.path);
+      final image = await ui.ImageDescriptor.encoded(data);
+      final aspect = image.width / image.height;
+      image.dispose();
+      data.dispose();
+      return aspect;
+    } catch (_) {
+      return null; // the photo is missing or damaged
+    }
+  }
+
+  Future<void> _addMark(MarkKind kind) async {
+    final i = _selected;
+    if (i == null) return;
+    await _preview.pause();
+    if (_timeline.indexAt(_preview.position) != i) {
+      await _preview.seek(_timeline.offsetOf(i));
+    }
+    if (!mounted || i >= _timeline.clips.length) return;
+    final aspect = await _pictureAspect(_timeline.clips[i]);
+    if (!mounted || i >= _timeline.clips.length) return;
+    if (aspect == null) {
+      _say('The picture is not ready yet. Try again in a moment.');
+      return;
+    }
+    final clip = _timeline.clips[i];
+    var mark = newMark(kind, aspect, _timeline.clips);
+    // A blur hides something for the whole clip, and a held picture is marked
+    // for as long as it is held. The others show for 3 seconds from here.
+    if (kind != MarkKind.blur && !clip.isStill) {
+      final here = clip.frameAt(_preview.position - _timeline.offsetOf(i));
+      final from = math.max(0, math.min(here, clip.frames - 30));
+      mark = mark.timed(clip.frameTicks(from), clip.frameTicks(from + 90));
+    }
+    _update(i, clip.copyWith(marks: [...clip.marks, mark]));
+    setState(() => _mark = clip.marks.length);
+    if (kind.hasText) await _editText();
+  }
+
+  void _changeMark(int i, int m, Mark next) {
+    if (i >= _timeline.clips.length) return;
+    final clip = _timeline.clips[i];
+    if (m >= clip.marks.length) return;
+    _update(i, clip.copyWith(marks: [...clip.marks]..[m] = next));
+  }
+
+  /// The picked mark and where it is, or null.
+  ({int i, int m, Mark mark})? get _picked {
+    final i = _selected, m = _mark;
+    if (i == null || m == null || i >= _timeline.clips.length) return null;
+    final marks = _timeline.clips[i].marks;
+    return m < marks.length ? (i: i, m: m, mark: marks[m]) : null;
+  }
+
+  /// Sets when the picked mark starts or ends, from the frame on screen.
+  void _timeMark({required bool start}) {
+    final picked = _picked;
+    if (picked == null) return;
+    final (:i, :m, :mark) = picked;
+    if (_timeline.indexAt(_preview.position) != i) {
+      _say('Move the playhead over the selected clip');
+      return;
+    }
+    final clip = _timeline.clips[i];
+    final frame = clip.frameAt(_preview.position - _timeline.offsetOf(i));
+    var from = mark.startTicks, until = mark.endTicks;
+    if (start) {
+      final here = clip.frameTicks(frame);
+      from = here;
+      if (until != null && until <= here) until = null;
+    } else {
+      final here = clip.frameTicks(frame + 1);
+      until = here;
+      if (from != null && from >= here) from = null;
+    }
+    _changeMark(i, m, mark.timed(from, until));
+  }
+
+  void _showMarkAlways() {
+    final picked = _picked;
+    if (picked == null) return;
+    _changeMark(picked.i, picked.m, picked.mark.timed(null, null));
+  }
+
+  void _deleteMark() {
+    final picked = _picked;
+    if (picked == null) return;
+    final clip = _timeline.clips[picked.i];
+    _mark = null;
+    _update(
+        picked.i, clip.copyWith(marks: [...clip.marks]..removeAt(picked.m)));
+  }
+
+  Future<void> _editText() async {
+    final picked = _picked;
+    if (picked == null) return;
+    final (:i, :m, :mark) = picked;
+    final step = mark.kind == MarkKind.step;
+    // A new label still says "Text": start with an empty box then.
+    var text = mark.text == 'Text' ? '' : mark.text;
+    final result = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(step ? 'Step number' : 'Text'),
+        content: TextFormField(
+          initialValue: text,
+          autofocus: true,
+          minLines: 1,
+          maxLines: step ? 1 : 4,
+          maxLength: step ? 3 : 200,
+          keyboardType: step ? TextInputType.number : TextInputType.multiline,
+          decoration: const InputDecoration(hintText: 'Type here'),
+          onChanged: (value) => text = value,
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, text),
+              child: const Text('Save')),
+        ],
+      ),
+    );
+    final typed = result?.trim() ?? '';
+    if (typed.isEmpty || !mounted) return;
+    _changeMark(i, m, mark.copyWith(text: typed));
+  }
+
+  void _openStyle() {
+    final picked = _picked;
+    if (picked == null) return;
+    showStyleSheet(context, picked.mark,
+        (next) => _changeMark(picked.i, picked.m, next));
+  }
+
+  /// Tools to add a mark, or for the picked one.
+  List<Widget> _markTools() {
+    final picked = _picked;
+    if (picked == null) {
+      return [
+        for (final (kind, icon, label) in _markKinds)
+          _Tool(icon, label, () => _addMark(kind)),
+      ];
+    }
+    final kind = picked.mark.kind;
+    final step = kind == MarkKind.step;
+    return [
+      if (kind.hasText || step)
+        _Tool(Icons.text_fields, step ? 'Number' : 'Text', _editText),
+      if (kind != MarkKind.spotlight)
+        _Tool(Icons.palette_outlined,
+            kind == MarkKind.blur ? 'Strength' : 'Style', _openStyle),
+      _Tool(Icons.first_page, 'From here', () => _timeMark(start: true)),
+      _Tool(Icons.last_page, 'Until here', () => _timeMark(start: false)),
+      _Tool(Icons.all_inclusive, 'Whole clip', _showMarkAlways),
+      _Tool(Icons.delete_outline, 'Delete', _deleteMark),
+    ];
+  }
+
   // ---- Export ----
 
   Future<void> _export() async {
@@ -812,10 +1031,20 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         ? _timeline.clips[index]
         : null;
     final selected = clip == null ? null : index;
+    // The mark tools belong to one clip and close when another is selected.
+    if (_marking != selected) {
+      _marking = null;
+      _mark = null;
+    }
     return PopScope(
       canPop: selected == null && _stage == null,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop && _stage == null) setState(() => _selected = null);
+        if (didPop || _stage != null) return;
+        if (_marking != null) {
+          _leaveMarks();
+        } else {
+          setState(() => _selected = null);
+        }
       },
       child: Scaffold(
         backgroundColor: panel,
@@ -951,7 +1180,13 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
               color: Colors.black,
               child: ListenableBuilder(
                 listenable: _preview,
-                builder: (context, child) => _picture(selected),
+                builder: (context, child) => Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    _picture(selected),
+                    if (_marksOnScreen() case final marks?) marks,
+                  ],
+                ),
               ),
             ),
           ),
@@ -1010,6 +1245,29 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
           child: VideoPlayer(video),
         ),
       ),
+    );
+  }
+
+  /// The marks over the picture, or null when there are none to show.
+  Widget? _marksOnScreen() {
+    final clip = _preview.current;
+    if (clip == null) return null;
+    final i = _timeline.indexAt(_preview.position);
+    final editing = _marking == i;
+    if (!editing && clip.marks.isEmpty) return null;
+    final size = _settings.frame;
+    return MarkView(
+      clip: clip,
+      at: clip.frameAt(_preview.position - _timeline.offsetOf(i)),
+      frame: Size(size.width.toDouble(), size.height.toDouble()),
+      picked: editing ? _mark : null,
+      onPick: editing
+          ? (m) {
+              _preview.pause();
+              setState(() => _mark = m);
+            }
+          : null,
+      onChange: editing ? (m, next) => _changeMark(i, m, next) : null,
     );
   }
 
@@ -1090,10 +1348,13 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
   /// Tools for the selected clip, or for the whole project.
   Widget _toolbar(int? i) {
     final List<Widget> tools;
-    if (i == null) {
+    if (i != null && _marking == i) {
+      tools = _markTools();
+    } else if (i == null) {
       tools = [
         _Tool(Icons.add_box_outlined, 'Add video', _addVideo),
         _Tool(Icons.fiber_manual_record, 'Record', _openRecord),
+        _Tool(Icons.gesture, 'Annotate', _annotateHere),
         _Tool(Icons.graphic_eq, 'Music/noise', _openSound),
         _Tool(Icons.add_photo_alternate_outlined, 'Add photo', _addPicture),
         _Tool(Icons.audio_file_outlined, 'Add audio', _addSound),
@@ -1116,6 +1377,7 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
         _Tool(Icons.graphic_eq, 'Music/noise', _openSound),
         _Tool(Icons.content_cut, 'Split',
             () => _atPlayhead(i, _timeline.split)),
+        _Tool(Icons.gesture, 'Annotate', () => _annotate(i)),
         if (!clip.isStill) _Tool(Icons.speed, 'Speed', () => _openSpeed(i)),
         if (sound)
           _Tool(Icons.volume_up_outlined, 'Volume', () => _openVolume(i)),
@@ -1145,14 +1407,20 @@ class _EditorState extends State<Editor> with WidgetsBindingObserver {
             IconButton(
               tooltip: 'Back',
               icon: const Icon(Icons.chevron_left),
-              onPressed: () => setState(() => _selected = null),
+              onPressed: () {
+                if (_marking == i) {
+                  _leaveMarks();
+                } else {
+                  setState(() => _selected = null);
+                }
+              },
             ),
           Expanded(
             child: ScrollConfiguration(
               behavior: const MouseDragScroll(),
               child: ListView(
                 // A new list per mode, so each starts at its first tool.
-                key: ValueKey(i == null),
+                key: ValueKey((i == null, _marking == i, _mark == null)),
                 scrollDirection: Axis.horizontal,
                 children: tools,
               ),

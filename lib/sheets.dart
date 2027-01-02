@@ -141,6 +141,79 @@ Future<void> showFadeSheet(
   if ((into, out) != before) onDone(into, out);
 }
 
+const _markColors = [
+  Mark.yellow,
+  0xFFFF3B30, // red
+  0xFF34C759, // green
+  0xFF0A84FF, // blue
+  0xFFFFFFFF,
+  0xFF000000,
+];
+
+/// Colour and size of a mark, or how strong a blur is. [onDone] is called once,
+/// when the panel closes.
+Future<void> showStyleSheet(
+    BuildContext context, Mark mark, ValueChanged<Mark> onDone) async {
+  var current = mark;
+  final blur = mark.kind == MarkKind.blur;
+  await _sheet(
+    context,
+    blur ? 'Blur strength' : 'Style',
+    (context, setSheet) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!blur) ...[
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final colour in _markColors)
+                InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: () => setSheet(
+                      () => current = current.copyWith(color: colour)),
+                  child: Container(
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                          width: 2,
+                          color: current.color == colour
+                              ? Colors.white
+                              : Colors.white24),
+                    ),
+                    child: CircleAvatar(
+                        radius: 15, backgroundColor: Color(colour)),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final (size, name) in const [
+              (0.7, 'Small'),
+              (1.0, 'Medium'),
+              (1.5, 'Large'),
+            ])
+              ChoiceChip(
+                label: Text(name),
+                selected: current.size == size,
+                onSelected: (_) =>
+                    setSheet(() => current = current.copyWith(size: size)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        _done(context),
+      ],
+    ),
+  );
+  if (current != mark) onDone(current);
+}
+
 void showSilenceSheet(
     BuildContext context, void Function(double noiseDb, double minPause) onRun) {
   var noise = -35.0;
