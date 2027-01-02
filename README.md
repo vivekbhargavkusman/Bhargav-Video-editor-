@@ -14,6 +14,14 @@ This repository is in the initial setup stage. The application implementation an
 - A polished, accessible interface
 - Cross-platform support
 
+## Tutorial marks
+
+Tap **Annotate** to put an arrow, box, circle, highlight, text, callout, step
+number, spotlight or blurred area on a clip. Drag a mark to place it, and use
+**From here** and **Until here** to set when it shows. Marks stay on their
+moment when the clip is split, trimmed or sped up, and are drawn into the
+exported video. A new blur covers its whole clip.
+
 ## Repository Structure
 
 ```text

@@ -2,7 +2,7 @@
 
 **Offline Video Editor & Tutorial Studio**
 
-Last update: 29 December 2026 (app version 0.5.0)
+Last update: 1 January 2027 (app version 0.5.0)
 
 - **Platforms:** Windows 10+ (x64), Android 7+ (arm64 first), iOS (arm64, in Stage 3)
 - **Stack:** C++23 engine, Flutter + Dart UI, Dart FFI over a stable C ABI, FFmpeg
@@ -126,8 +126,8 @@ Also: unsupported or damaged files are reported clearly; missing media is report
 - [x] Freeze frame
 - [ ] Cursor highlight, click animation and magnifier (Windows); tap markers (phone)
 - [ ] Automatic and manual zoom, pan, keyframes
-- [ ] Spotlight and dimmed background; blur or mosaic for private information
-- [ ] Arrows, circles, rectangles, highlighter, numbered steps, labels, callouts
+- [x] Spotlight and dimmed background; blur or mosaic for private information
+- [x] Arrows, circles, rectangles, highlighter, numbered steps, labels, callouts
 - [ ] Hindi and English text, animated text and shapes, lower thirds, stickers, timer
 - [ ] Intro, outro, chapter markers, tutorial presets
 - [ ] Keystroke display (Windows only, switched on by the user)
