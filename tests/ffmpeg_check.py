@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
@@ -36,6 +37,12 @@ class Mix(ctypes.Structure):
                 ("has_music", ctypes.c_int32), ("duck", ctypes.c_int32),
                 ("normalize", ctypes.c_int32),
                 ("faststart", ctypes.c_int32)]
+
+
+class Mark(ctypes.Structure):
+    _fields_ = [("picture", ctypes.c_char_p), ("blur", ctypes.c_double)] + [
+        (name, ctypes.c_int32)
+        for name in ("first", "last", "x", "y", "width", "height")]
 
 
 lib = ctypes.CDLL(os.path.abspath(sys.argv[1]))
@@ -154,6 +161,75 @@ def render(work, name, source, clip, width=1280, height=720, denoise=False):
     return out
 
 
+def box_png(path, width, height, box, rgba):
+    """A see-through PNG with one box (x, y, w, h) of one colour."""
+    x, y, w, h = box
+    empty = bytes(width * 4)
+    row = bytearray(empty)
+    row[x * 4:(x + w) * 4] = bytes(rgba) * w
+    data = b"".join(b"\0" + (bytes(row) if y <= j < y + h else empty)
+                    for j in range(height))
+
+    def chunk(kind, body):
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body)))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                + chunk(b"IDAT", zlib.compress(data)) + chunk(b"IEND", b""))
+    return path
+
+
+def render_marked(work, name, source, clip, marks, width=1280, height=720):
+    out = os.path.join(work, name)
+    settings = Render(width, height, 0, 0)
+    ffmpeg(engine("bve_marked_segment_args", ctypes.byref(clip),
+                  ctypes.byref(settings), (Mark * len(marks))(*marks),
+                  len(marks), source, out))
+    return out
+
+
+def picture_mark(file, first, last):
+    return Mark(file.encode(), 0, first, last, 0, 0, 0, 0)
+
+
+def blur_mark(first, last, x, y, width, height):
+    return Mark(None, 20, first, last, x, y, width, height)
+
+
+def regions(path, box, channels="rgb24"):
+    """The pixels of the box (x, y, w, h) in every frame."""
+    x, y, w, h = box
+    done = subprocess.run(
+        [FFMPEG, "-nostdin", "-v", "error", "-i", path, "-vf",
+         f"crop={w}:{h}:{x}:{y},format={channels}", "-f", "rawvideo", "-"],
+        capture_output=True, timeout=120)
+    size = w * h * (3 if channels == "rgb24" else 1)
+    return [done.stdout[at:at + size]
+            for at in range(0, len(done.stdout), size)]
+
+
+def mean(values):
+    return sum(values) / max(1, len(values))
+
+
+def red_frames(path, box):
+    return [n for n, f in enumerate(regions(path, box))
+            if mean(f[0::3]) > 180 and mean(f[1::3]) < 70
+            and mean(f[2::3]) < 70]
+
+
+def flat_frames(path, box):
+    """Frames in which the detail inside the box is gone."""
+    out = []
+    for n, f in enumerate(regions(path, box, "gray")):
+        middle = mean(f)
+        if mean([abs(v - middle) for v in f]) < 15:
+            out.append(n)
+    return out
+
+
 def expect_segment(path, clip, width, height, what):
     count = lib.bve_frame_count(ctypes.byref(clip))
     got = (frames(path), samples(path), size_of(path))
@@ -250,8 +326,78 @@ def main():
     check(first > 30 and last > 30,
           f"it shows the chosen picture (PSNR {first:.1f} / {last:.1f} dB)")
 
+    print("Marks")
+    red = (255, 0, 0, 255)
+    arrow_at = (800, 100, 200, 120)  # where the box is drawn
+    arrow = box_png(p("arrow.png"), 1280, 720, arrow_at, red)
+    checks = make(p("checks.mp4"), "-f", "lavfi", "-i",
+                  "nullsrc=s=640x360:r=30:d=6,geq=lum='if(mod(floor(X/8)"
+                  "+floor(Y/8),2),235,16)':cb=128:cr=128", *tone, *h264,
+                  "-c:a", "aac")
+    hidden = (200, 400, 320, 160)  # the blurred area
+    inside = (240, 440, 240, 80)  # well inside it
+    elsewhere = (800, 400, 240, 80)
+    clip = clip_of(1.0, 2.0)
+    plain = render(work, "checks.mov", checks, clip)
+    out = render_marked(work, "marked.mov", checks, clip,
+                        [picture_mark(arrow, 15, 44),
+                         blur_mark(30, 59, *hidden)])
+    expect_segment(out, clip, 1280, 720, "picture and blur")
+    got = red_frames(out, arrow_at)
+    check(got == list(range(15, 45)),
+          f"the picture is there from frame 15 to 44: {got[:1]}..{got[-1:]}")
+    got = flat_frames(out, inside)
+    check(got == list(range(30, 60)),
+          f"the area is blurred from frame 30 to 59: {got[:1]}..{got[-1:]}")
+    check(not flat_frames(out, elsewhere) and not flat_frames(plain, inside),
+          "nothing else is blurred")
+    first = psnr(picture(out, 0, p("m0.png")), picture(plain, 0, p("p0.png")))
+    check(first > 35, f"a frame without marks is untouched ({first:.1f} dB)")
+
+    # A half black layer (the spotlight) halves the brightness.
+    shade = box_png(p("shade.png"), 1280, 720, (0, 0, 1280, 360),
+                    (0, 0, 0, 128))
+    out = render_marked(work, "shade.mov", normal, clip,
+                        [picture_mark(shade, 0, 59)])
+    top, bottom = (0, 0, 1280, 300), (0, 420, 1280, 300)
+    clear = render(work, "clear.mov", normal, clip)
+    dark = mean(regions(out, top, "gray")[5])
+    light = mean(regions(clear, top, "gray")[5])
+    same = mean(regions(out, bottom, "gray")[5])
+    was = mean(regions(clear, bottom, "gray")[5])
+    check(0.4 < dark / light < 0.6 and abs(same - was) < 3,
+          f"see-through layers darken ({light:.0f} -> {dark:.0f}), the rest "
+          f"stays ({was:.0f} -> {same:.0f})")
+
+    # Many marks at once, on a freeze frame, a sound clip and in 9:16.
+    freeze = clip_of(0.0, 1.5, still=2.0)
+    many = [picture_mark(arrow, n, n + 2) for n in range(0, 45, 3)]
+    many += [blur_mark(0, 44, *hidden), blur_mark(0, 44, 0, 0, 2, 2),
+             blur_mark(0, 44, 1270, 710, 10, 10)]
+    out = render_marked(work, "marked_freeze.mov", checks, freeze, many)
+    expect_segment(out, freeze, 1280, 720, "18 marks on a freeze frame")
+    check(len(red_frames(out, arrow_at)) == 45
+          and len(flat_frames(out, inside)) == 45, "all of them show")
+    voice = make(p("voice.wav"), *tone)
+    sound = clip_of(0.0, 1.0)
+    sound.reserved = 1  # no picture
+    out = render_marked(work, "marked_sound.mov", voice, sound,
+                        [picture_mark(arrow, 0, 9)])
+    expect_segment(out, sound, 1280, 720, "mark over a sound clip")
+    check(red_frames(out, arrow_at) == list(range(10)), "it shows there too")
+    tall = box_png(p("tall_mark.png"), 720, 1280, (100, 100, 200, 120), red)
+    os.makedirs(p("100%d folder"), exist_ok=True)
+    shutil.copy(tall, p("100%d folder/mark.png"))
+    short_clip = clip_of(0.0, 1.0)
+    out = render_marked(work, "marked_tall.mov", portrait, short_clip,
+                        [picture_mark(p("100%d folder/mark.png"), 0, 29)],
+                        720, 1280)
+    expect_segment(out, short_clip, 720, 1280, "mark in 9:16, % in the path")
+    check(len(red_frames(out, (100, 100, 200, 120))) == 30, "it is drawn")
+
     print("Joining")
-    parts = ["plain.mov", "fast.mov", "quiet.mov", "freeze.mov"]
+    parts = ["plain.mov", "fast.mov", "quiet.mov", "freeze.mov",
+             "marked.mov"]
     listing = p("list.txt")
     with open(listing, "w") as f:
         f.writelines(f"file '{name}'\n" for name in parts)

@@ -146,6 +146,86 @@ void test_segment() {
   CHECK(contains(graph, "anullsrc"));
 }
 
+Args marked(const BveClip& c, const std::vector<BveMark>& marks,
+            const BveRender& r = hd) {
+  return args([&](char* out, int32_t cap) {
+    return bve_marked_segment_args(&c, &r, marks.data(),
+                                   static_cast<int32_t>(marks.size()), "in.mp4",
+                                   "out.mov", out, cap);
+  });
+}
+
+BveMark picture_mark(const char* file, int32_t first, int32_t last) {
+  return {file, 0, first, last, 0, 0, 0, 0};
+}
+
+BveMark blur_mark(int32_t x, int32_t y, int32_t width, int32_t height) {
+  return {nullptr, 20, 0, 59, x, y, width, height};
+}
+
+void test_marks() {
+  CHECK(marked(clip(), {}) == segment(clip()));
+
+  const Args a = marked(clip(3, 2), {picture_mark("arrow.png", 15, 44),
+                                     blur_mark(100, 60, 300, 200),
+                                     picture_mark("text.png", 0, 59)});
+  // The clip is input 0, the pictures follow in order. The seek stays on the
+  // clip, and "%" in a folder name must not be read as a number pattern.
+  std::vector<std::string> inputs;
+  for (size_t i = 0; i + 1 < a.size(); ++i) {
+    if (a[i] == "-i") inputs.push_back(a[i + 1]);
+  }
+  CHECK((inputs == std::vector<std::string>{"in.mp4", "arrow.png", "text.png"}));
+  CHECK(after(a, "-ss") == "3.000");
+  CHECK(after(a, "-pattern_type") == "none");
+  const std::string graph = after(a, "-filter_complex");
+  CHECK(contains(graph, "crop=300:200:100:60,gblur=sigma=20.00:steps=3:"
+                        "enable='between(n,0,59)'"));
+  CHECK(contains(graph, "overlay=0:0:format=yuv420:enable='between(n,15,44)'"));
+  CHECK(contains(graph, "[m0]split[a0][b0]"));  // blur comes first
+  CHECK(contains(graph, "[m1][p1]overlay"));    // then the arrow
+  CHECK(contains(graph, "[m2][p2]overlay"));    // then the text
+  CHECK(contains(graph, "enable='between(n,0,59)'[v];"));
+
+  // Marks also go on a freeze frame and on the black picture of a sound clip.
+  BveClip freeze = clip();
+  freeze.still = 4;
+  CHECK(contains(after(marked(freeze, {picture_mark("a.png", 0, 59)}),
+                       "-filter_complex"),
+                 "stop=59[m0];"));
+  BveClip sound = clip();
+  sound.no_picture = 1;
+  CHECK(contains(after(marked(sound, {picture_mark("a.png", 0, 59)}),
+                       "-filter_complex"),
+                 "format=yuv420p[m0];"));
+
+  const BveClip ok = clip();
+  const auto refused = [&](const BveMark& m) {
+    return bve_marked_segment_args(&ok, &hd, &m, 1, "a", "b", nullptr, 0) == -7;
+  };
+  CHECK(!refused(blur_mark(0, 0, 1280, 720)));
+  CHECK(refused(blur_mark(1, 0, 20, 20)));       // odd number
+  CHECK(refused(blur_mark(0, 0, 21, 20)));       // odd number
+  CHECK(refused(blur_mark(-2, 0, 20, 20)));      // left of the picture
+  CHECK(refused(blur_mark(1270, 0, 20, 20)));    // past the right edge
+  CHECK(refused(blur_mark(0, 710, 20, 20)));     // past the bottom
+  CHECK(refused(blur_mark(0, 0, 0, 20)));        // nothing to blur
+  CHECK(refused(picture_mark("", 0, 1)));        // no file name
+  CHECK(refused(picture_mark("a.png", -1, 1)));  // before the clip
+  CHECK(refused(picture_mark("a.png", 2, 1)));   // ends before it starts
+  BveMark weak = blur_mark(0, 0, 20, 20);
+  weak.blur = 0;
+  CHECK(refused(weak));
+  weak.blur = std::nan("");
+  CHECK(refused(weak));
+  const BveMark one = picture_mark("a.png", 0, 1);
+  CHECK(bve_marked_segment_args(&ok, &hd, &one, 201, "a", "b", nullptr, 0) ==
+        -7);
+  CHECK(bve_marked_segment_args(&ok, &hd, &one, -1, "a", "b", nullptr, 0) == -7);
+  CHECK(bve_marked_segment_args(&ok, &hd, nullptr, 1, "a", "b", nullptr, 0) ==
+        -7);
+}
+
 void test_errors() {
   const BveClip ok = clip();
   const BveClip bad = clip(0, 2, 9);
@@ -277,6 +357,7 @@ void test_keep_ranges() {
 int main() {
   test_frame_count();
   test_segment();
+  test_marks();
   test_errors();
   test_finish();
   test_copy_and_others();
